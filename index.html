@@ -2017,14 +2017,14 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       if (!user) return bad(401, { ok: false, code: 'AUTH_REQUIRED' });
       var b = Object.assign({}, body, { renterId: user.id });
       var br = api.createBooking(db, b);
-      return br.ok ? ok({ ok: true, order: orderView(db, br.order) }) : bad(409, br);
+      return br.ok ? ok({ ok: true, order: orderView(db, br.order, user && user.id) }) : bad(409, br);
     }
     if (path === '/orders') {
       if (!user) return bad(401, { ok: false, code: 'AUTH_REQUIRED' });
       var rows = db.orders;
       if (user.role === 'renter') rows = rows.filter(function (o) { return o.renterId === user.id; });
       else if (user.role === 'owner') rows = rows.filter(function (o) { return o.units.some(function (u) { return u.ownerId === user.id; }); });
-      return ok({ orders: rows.slice().sort(function (a, b2) { return a.createdAt < b2.createdAt ? 1 : -1; }).map(function (o) { return orderView(db, o); }) });
+      return ok({ orders: rows.slice().sort(function (a, b2) { return a.createdAt < b2.createdAt ? 1 : -1; }).map(function (o) { return orderView(db, o, user && user.id); }) });
     }
     if (path.indexOf('/orders/') === 0 && method === 'GET') {
       if (!user) return bad(401, { ok: false, code: 'AUTH_REQUIRED' });
@@ -2032,7 +2032,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       var o = db.orders.filter(function (x) { return x.id === key || x.code === key; })[0];
       if (!o) return bad(404, { ok: false, code: 'NOT_FOUND' });
       var allowed = user.role === 'admin' || o.renterId === user.id || o.units.some(function (u) { return u.ownerId === user.id; });
-      return allowed ? ok({ order: orderView(db, o) }) : bad(403, { ok: false, code: 'FORBIDDEN' });
+      return allowed ? ok({ order: orderView(db, o, user && user.id) }) : bad(403, { ok: false, code: 'FORBIDDEN' });
     }
     if (/^\/orders\/[^/]+\/scan$/.test(path)) {
       if (!user) return bad(401, { ok: false, code: 'AUTH_REQUIRED' });
@@ -2043,7 +2043,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     if (/^\/orders\/[^/]+\/cancel$/.test(path)) {
       var cid = decodeURIComponent(path.split('/')[2]);
       var cr = api.cancelOrder(db, { orderId: cid, actorId: user && user.id });
-      return cr.ok ? ok({ ok: true, order: orderView(db, cr.order) }) : bad(400, cr);
+      return cr.ok ? ok({ ok: true, order: orderView(db, cr.order, user && user.id) }) : bad(400, cr);
     }
     if (/^\/orders\/[^/]+\/review$/.test(path)) {
       var rid = decodeURIComponent(path.split('/')[2]);
@@ -2081,7 +2081,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     if (path === '/owner/statement') {
       if (!user || user.role !== 'owner') return bad(403, { ok: false, code: 'FORBIDDEN' });
       var st = api.ownerStatement(db, user.id);
-      st.orders = db.orders.filter(function (o) { return o.units.some(function (u) { return u.ownerId === user.id; }); }).map(function (o) { return orderView(db, o); });
+      st.orders = db.orders.filter(function (o) { return o.units.some(function (u) { return u.ownerId === user.id; }); }).map(function (o) { return orderView(db, o, user && user.id); });
       return ok(st);
     }
     if (path === '/admin/overview') {
@@ -2089,8 +2089,8 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       return ok({
         stats: api.stats(db),
         pending: db.listings.filter(function (L3) { return L3.status === 'pending'; }).map(function (L3) { var c = listingCard(db, L3); c.rejectReasonAr = L3.rejectReasonAr; return c; }),
-        liveOrders: db.orders.filter(api.isLive).map(function (o) { return orderView(db, o); }),
-        inspection: db.orders.filter(function (o) { return o.status === 'inspection'; }).map(function (o) { return orderView(db, o); }),
+        liveOrders: db.orders.filter(api.isLive).map(function (o) { return orderView(db, o, user && user.id); }),
+        inspection: db.orders.filter(function (o) { return o.status === 'inspection'; }).map(function (o) { return orderView(db, o, user && user.id); }),
         eligible: db.earnings.filter(function (e) { return e.status === 'eligible'; }).map(function (e) {
           var ow = api.getUser(db, e.ownerId) || {};
           return Object.assign({}, e, { ownerNameAr: ow.nameAr, ownerNameEn: ow.nameEn });
@@ -2108,13 +2108,13 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       if (!user || user.role !== 'admin') return bad(403, { ok: false, code: 'FORBIDDEN' });
       var aid = decodeURIComponent(path.split('/')[3]);
       var ar = api.advanceOrder(db, Object.assign({}, body, { orderId: aid, actorId: user.id }));
-      return ar.ok ? ok({ ok: true, order: orderView(db, ar.order) }) : bad(400, ar);
+      return ar.ok ? ok({ ok: true, order: orderView(db, ar.order, user && user.id) }) : bad(400, ar);
     }
     if (/^\/admin\/orders\/[^/]+\/settle$/.test(path)) {
       if (!user || user.role !== 'admin') return bad(403, { ok: false, code: 'FORBIDDEN' });
       var sid2 = decodeURIComponent(path.split('/')[3]);
       var sr = api.settleDeposit(db, Object.assign({}, body, { orderId: sid2, actorId: user.id }));
-      return sr.ok ? ok({ ok: true, order: orderView(db, sr.order) }) : bad(400, sr);
+      return sr.ok ? ok({ ok: true, order: orderView(db, sr.order, user && user.id) }) : bad(400, sr);
     }
     if (/^\/admin\/listings\/[^/]+\/moderate$/.test(path)) {
       if (!user || user.role !== 'admin') return bad(403, { ok: false, code: 'FORBIDDEN' });
