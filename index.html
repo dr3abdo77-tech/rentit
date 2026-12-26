@@ -1331,7 +1331,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     db.payouts.push(pr);
     o1Earnings.forEach(function (e) { e.paidAt = pr.createdAt; e.payoutId = pr.id; });
 
-    db.audit.push({ at: ts(-17, '10:00'), actorId: 'adm-1', action: 'payout_run', target: pr.code, note: 'Simulated payout to owner' });
+    db.audit.push({ at: ts(-17, '10:00'), actorId: 'adm-1', action: 'payout_run', target: pr.code, note: 'صرف تجريبي للمالك' });
 
     // seeded people already went through the identity check: their documents exist and stay
     db.users.forEach(function (u6) {
@@ -5090,9 +5090,36 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         }).join('') : '<p class="small muted">—</p>') + '</div></div>';
     }
 
+    // audit actions are enum keys: never print them raw in either language
+    var AUDIT_LABEL = {
+      register: ['تسجيل حساب', 'Account registered'],
+      verification_submitted: ['إرسال مستندات التحقق', 'Verification submitted'],
+      verification_verified: ['قبول التحقق', 'Verification approved'],
+      verification_rejected: ['رفض التحقق', 'Verification rejected'],
+      scan_handover: ['سكان التسليم', 'Handover scan'],
+      scan_return_complete: ['سكان الإرجاع مكتمل', 'Return scan complete'],
+      review_added: ['تقييم جديد', 'Review added'],
+      payout_run: ['صرف مستحقات', 'Payout run'],
+      payment_declined: ['دفع مرفوض', 'Payment declined'],
+      order_cancelled: ['إلغاء طلب', 'Order cancelled'],
+      order_confirmed: ['تأكيد طلب', 'Order confirmed'],
+      order_handed_over: ['تسليم طلب', 'Order handed over'],
+      order_completed: ['إتمام طلب', 'Order completed'],
+      listing_submitted: ['إرسال قطعة للمراجعة', 'Listing submitted'],
+      listing_approved: ['قبول قطعة', 'Listing approved'],
+      listing_rejected: ['رفض قطعة', 'Listing rejected'],
+      deposit_settled: ['تسوية التأمين', 'Deposit settled'],
+      booking_confirmed_visa: ['حجز مؤكد بالفيزا', 'Booking confirmed (Visa)'],
+      blocks_updated: ['تعديل الأيام المتوقفة', 'Blocked days updated']
+    };
+    var auditLabel = function (k) {
+      var r = AUDIT_LABEL[k];
+      if (r) return I.lang === 'ar' ? r[0] : r[1];
+      return I.lang === 'ar' ? 'تحديث على الطلب' : String(k || '').replace(/_/g, ' ');
+    };
     return head + '<div class="panel"><h4>' + esc(t('tabAudit')) + '</h4><div class="log mt8">' +
       o.audit.map(function (a) {
-        return '<div><b>' + esc(a.action) + '</b> · ' + esc(a.target || '') + ' · ' +
+        return '<div><b>' + esc(auditLabel(a.action)) + '</b> · ' + esc(a.target || '') + ' · ' +
           esc(new Date(a.at).toLocaleString(I.lang === 'ar' ? 'ar-EG' : 'en-GB', { timeZone: 'Africa/Cairo' })) +
           (a.note ? ' · <span class="muted">' + esc(a.note) + '</span>' : '') + '</div>';
       }).join('') + '</div></div>';
