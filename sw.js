@@ -2,7 +2,7 @@
 /* VERSION is the build id of this index.html (tools/build-pwa.js): every deploy gets a
    new cache name, and activate() deletes every other cache, so an old entry - including a
    404 cached by an earlier worker - cannot survive an update. */
-const VERSION = '1cf9e12b';
+const VERSION = 'a80675fc';
 const CACHE = 'rentit-' + VERSION;
 const SHELL = [
   './',

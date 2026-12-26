@@ -6533,6 +6533,73 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
 
   function go(hash) { location.hash = hash; }
 
+  /* One place that turns the card step into a booking. Both the confirm button and the
+     bank's 3-D Secure step call this directly: the flow continues off the state change,
+     never by looking for a button that an async render has not produced yet. */
+  async function submitBooking(s) {
+    var co = s.checkout;
+    var PAY = window.RentitPay;
+    if (!PAY) { co.error = 'payments unavailable'; render(); return; }
+
+    var card = { number: co.card, name: co.cardName, exp: co.cardExp, cvc: co.cardCvc };
+    var v = PAY.validate(card);
+    if (!v.ok) { co.errs = v.errs; co.error = null; co.step = 3; await render(); return; }
+    var tok = PAY.tokenize(card);
+    if (!tok.ok) { co.error = I.err(tok.code || 'CARD_DECLINED'); co.step = 3; await render(); return; }
+    co.token = tok.token; co.brand = tok.brand; co.last4 = tok.last4;
+    co.processing = true; co.error = null; co.errs = null; await render();
+    await new Promise(function (r) { setTimeout(r, 1400); });
+
+    if (!co.requestKey) co.requestKey = 'req-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    var payload = {
+      listingIds: Cart.ids(), start: s.dates.start, end: s.dates.end,
+      deliverySlot: co.slots.delivery || 'morning', pickupSlot: co.slots.pickup || 'evening',
+      address: co.address, method: 'visa',
+      payment: { method: 'visa', token: tok.token, brand: tok.brand, last4: tok.last4,
+                 threeDS: co.threeDS && co.threeDS.status === 'passed' ? { status: 'passed', ref: co.threeDS.ref } : { status: 'pending' } },
+      meetTime: co.meetTime || null,
+      requestKey: co.requestKey
+    };
+    var res = await API.book(payload);
+    co.processing = false;
+
+    if (res.ok) {
+      Cart.clear();
+      co.done = { code: res.order.code, id: res.order.id };
+      co.card = ''; co.cardCvc = ''; co.cardExp = ''; co.cardName = ''; co.errs = null;
+      co.token = null; co.threeDS = null;
+      co.step = 1; co.requestKey = null; co.error = null;
+      U.toast(I.t('orderConfirmed'));
+      await render();
+      return;
+    }
+    if (res.code === 'THREE_DS_REQUIRED') {
+      co.threeDS = { status: 'required', token: tok.token, challenge: res.challenge || {} };
+      co.requestKey = null;
+      co.step = 3; co.error = null; co.errs = null;
+      await render();
+      return;
+    }
+    if (res.code === 'CARD_DECLINED') {
+      co.step = 3; co.requestKey = null; co.threeDS = null; co.errs = null;
+      co.error = res.reason === 'INSUFFICIENT_FUNDS' ? I.t('payInsufficient') : I.t('payDeclined');
+      await render();
+      return;
+    }
+    if (res.code === 'CONFLICT') {
+      var names = (res.conflicts || []).map(function (x) { return x.listingId; }).join(', ');
+      co.error = (I.lang === 'ar' ? 'التواريخ دي بقت محجوزة لـ: ' : 'Those dates are now taken for: ') + names +
+        (I.lang === 'ar' ? ' — راجع السلة واختار تواريخ تانية.' : ' — check the cart and pick other dates.');
+      co.step = 1;
+      go('#/cart');
+      U.toast(co.error, true);
+      return;
+    }
+    co.error = I.err(res.code || 'BAD_STATE');
+    co.requestKey = null;
+    await render();
+  }
+
   /* ---------- click delegation ---------- */
   document.addEventListener('click', async function (e) {
     var el = e.target.closest('[data-act]');
@@ -6660,72 +6727,11 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       var co = s.checkout;
       if (!App.user) { go('#/login'); return; }
       if (co.processing) return;
-      var PAY = window.RentitPay;
-      if (!PAY) { co.error = 'payments unavailable'; render(); return; }
-
-      /* the card is validated and tokenised here, in the browser. Only the token, the
-         brand and the last four digits ever leave this function. */
-      var card = { number: co.card, name: co.cardName, exp: co.cardExp, cvc: co.cardCvc };
-      var v = PAY.validate(card);
-      if (!v.ok) { co.errs = v.errs; co.error = null; co.step = 3; render(); return; }
-      var tok = PAY.tokenize(card);
-      if (!tok.ok) { co.error = I.err(tok.code || 'CARD_DECLINED'); co.step = 3; render(); return; }
-      co.token = tok.token; co.brand = tok.brand; co.last4 = tok.last4;
-      co.processing = true; co.error = null; co.errs = null; render();
-      await new Promise(function (r) { setTimeout(r, 1400); });
-
-      if (!co.requestKey) co.requestKey = 'req-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
-      var payload = {
-        listingIds: Cart.ids(), start: s.dates.start, end: s.dates.end,
-        deliverySlot: co.slots.delivery || 'morning', pickupSlot: co.slots.pickup || 'evening',
-        address: co.address, method: 'visa',
-        payment: { method: 'visa', token: tok.token, brand: tok.brand, last4: tok.last4,
-                   threeDS: co.threeDS && co.threeDS.status === 'passed' ? { status: 'passed', ref: co.threeDS.ref } : { status: 'pending' } },
-        meetTime: co.meetTime || null,
-        requestKey: co.requestKey
-      };
-      var res = await API.book(payload);
-      co.processing = false;
-
-      if (res.ok) {
-        Cart.clear();
-        co.done = { code: res.order.code, id: res.order.id };
-        co.card = ''; co.cardCvc = ''; co.cardExp = ''; co.cardName = ''; co.errs = null;
-        co.token = null; co.threeDS = null;
-        co.step = 1; co.requestKey = null; co.error = null;
-        U.toast(I.t('orderConfirmed'));
-        render();
-        return;
-      }
-      if (res.code === 'THREE_DS_REQUIRED') {
-        co.threeDS = { status: 'required', token: tok.token, challenge: res.challenge || {} };
-        co.requestKey = null;
-        co.step = 3; co.error = null; co.errs = null;
-        render();
-        return;
-      }
-      if (res.code === 'CARD_DECLINED') {
-        co.step = 3; co.requestKey = null; co.threeDS = null; co.errs = null;
-        co.error = res.reason === 'INSUFFICIENT_FUNDS' ? I.t('payInsufficient') : I.t('payDeclined');
-        render();
-        return;
-      }
-      if (res.code === 'CONFLICT') {
-        var names = (res.conflicts || []).map(function (x) { return x.listingId; }).join(', ');
-        co.error = (I.lang === 'ar' ? 'التواريخ دي بقت محجوزة لـ: ' : 'Those dates are now taken for: ') + names +
-          (I.lang === 'ar' ? ' — راجع السلة واختار تواريخ تانية.' : ' — check the cart and pick other dates.');
-        co.step = 1;
-        go('#/cart');
-        U.toast(co.error, true);
-        return;
-      }
-      co.error = I.err(res.code || 'BAD_STATE');
-      co.requestKey = null;
-      render();
+      await submitBooking(s);
       return;
     }
 
-    /* the bank's own step: check the code, then let the booking through */
+    /* the bank's own step: check the code, then continue the same booking directly */
     if (act === 'co-3ds') {
       var c3 = s.checkout;
       var PAY3 = window.RentitPay;
@@ -6736,10 +6742,9 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       c3.errs = null;
       c3.requestKey = null;
       c3.step = 4;
-      render();
-      /* continue the same booking now that the bank has confirmed */
-      var again = document.querySelector('[data-act=co-confirm]');
-      if (again) again.click();
+      await render();
+      /* no second press: the confirm that the bank asked for is the one that books */
+      await submitBooking(s);
       return;
     }
     if (act === 'co-3ds-cancel') {
