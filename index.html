@@ -548,6 +548,8 @@ html[lang="en"] .hero h1{max-width:20ch}
 .live-meter{margin-top:8px;height:10px;border-radius:999px;background:var(--bg);border:1px solid var(--line);overflow:hidden}
 .live-bar{height:100%;width:0;background:var(--amber);transition:width .12s linear}
 .live-hint{margin-top:6px}
+.live-status{margin-top:8px;min-height:16px}
+.err-text{color:var(--bad);font-weight:600}
 
 /* ---------- category strip: fit all twelve at desktop widths ---------- */
 @media (min-width:1280px){
@@ -2771,21 +2773,39 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
   'use strict';
 
   var BASE = 'models/';
-  var ready = null;
+  var coreReady = null;   // detector + landmarks: everything the turn needs (about 550 KB)
+  var fullReady = null;   // + the recognition net (6.4 MB), only for the 1:1 comparison
 
-  function load() {
-    if (ready) return ready;
-    ready = new Promise(function (resolve, reject) {
+  /* Loaded in two steps on purpose. The liveness challenge only needs the
+     detector and the landmark net, so the turn never waits behind the 6 MB
+     recognition weights on a slow connection. A failed load is not remembered,
+     so the retry button can actually retry. */
+  function loadCore(onStep) {
+    if (coreReady) { if (onStep) onStep('ready'); return coreReady; }
+    coreReady = new Promise(function (resolve, reject) {
       if (typeof faceapi === 'undefined') return reject(new Error('FACE_LIB_MISSING'));
-      Promise.all([
-        faceapi.nets.tinyFaceDetector.loadFromUri(BASE),
-        faceapi.nets.faceLandmark68Net.loadFromUri(BASE),
-        faceapi.nets.faceRecognitionNet.loadFromUri(BASE)
-      ]).then(function () { resolve(true); }).catch(reject);
+      if (onStep) onStep('detector');
+      faceapi.nets.tinyFaceDetector.loadFromUri(BASE)
+        .then(function () {
+          if (onStep) onStep('landmarks');
+          return faceapi.nets.faceLandmark68Net.loadFromUri(BASE);
+        })
+        .then(function () { if (onStep) onStep('ready'); resolve(true); })
+        .catch(function (e) { coreReady = null; reject(e); });
     });
-    // a failed load must not be remembered: the retry button has to be able to try again
-    ready = ready.catch(function (e) { ready = null; throw e; });
-    return ready;
+    return coreReady;
+  }
+
+  function load(onStep) {
+    if (fullReady) { if (onStep) onStep('ready'); return fullReady; }
+    fullReady = loadCore(onStep)
+      .then(function () {
+        if (onStep) onStep('matcher');
+        return faceapi.nets.faceRecognitionNet.loadFromUri(BASE);
+      })
+      .then(function () { if (onStep) onStep('ready'); return true; })
+      .catch(function (e) { fullReady = null; throw e; });
+    return fullReady;
   }
 
   // face-api needs an element, not a data URL: decode strings into an Image first
@@ -2824,7 +2844,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
 
   // landmarks only, on a live <video>: the liveness loop calls this every ~130 ms
   function landmarks(el, inputSize) {
-    return load().then(function () {
+    return loadCore().then(function () {
       return faceapi.detectSingleFace(el, detector(inputSize || 224, 0.35)).withFaceLandmarks();
     }).then(function (det) {
       if (!det) return { ok: false, reason: 'NO_FACE' };
@@ -2885,7 +2905,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     });
   }
 
-  root.Face = { load: load, describe: describe, landmarks: landmarks, geometry: geometry,
+  root.Face = { load: load, loadCore: loadCore, describe: describe, landmarks: landmarks, geometry: geometry,
                 compare: compare, compareDescriptors: compareDescriptors, toElement: toElement };
   if (typeof module !== 'undefined' && module.exports) module.exports = root.Face;
 })(typeof self !== 'undefined' ? self : this);
@@ -2951,7 +2971,11 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
                    'No head movement. The check needs you to turn your head the way it asked. A printed photo or a still image cannot pass this check.' ],
     FACE_CHANGED: [ 'الوش اتغيّر وسط الفحص. خلّي نفس الشخص قدام الكاميرا من الأول للآخر.',
                     'The face changed during the check. Keep the same person in front of the camera throughout.' ],
-    CAMERA: [ 'الكاميرا اتقطعت وسط الفحص.', 'The camera stopped during the check.' ]
+    CAMERA: [ 'الكاميرا اتقطعت وسط الفحص.', 'The camera stopped during the check.' ],
+    TIMEOUT: [ 'الفحص واخد وقت أطول من اللازم. جرّب تاني وخلّي وشك في النور.',
+               'The check took longer than it should. Try again and keep your face in good light.' ],
+    ENGINE: [ 'فحص الحركة مش شغال على المتصفح ده. تقدر تكمّل بصورة من جهازك دلوقتي.',
+              'The liveness check cannot run in this browser. You can continue with a photo from this device.' ]
   };
 
   function stopCam() {
@@ -3007,8 +3031,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         picker.value = camId || (cams[0] && cams[0].deviceId) || '';
       }
     }
-    // the liveness challenge starts itself once there is a picture to read
-    if (st.step === 'face' && st.camState === 'live' && !st.live && !st.liveResult) startLive();
+    maybeStartLive();
   }
 
   function looksIR(label) { return /infra|\bir\b|depth|hello|windows hello|tof|thermal/i.test(label || ''); }
@@ -3097,15 +3120,75 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     return cv.toDataURL('image/jpeg', 0.85);
   }
 
+  /* ---------- loading the nets: visible, and never on the turn's critical path ---------- */
+  var MODEL_STEP = {
+    detector: [ 'بنحمّل كاشف الوش… (1 من 3)', 'Loading the face detector… (1 of 3)' ],
+    landmarks: [ 'بنحمّل نقاط الوش… (2 من 3)', 'Loading the face landmarks… (2 of 3)' ],
+    matcher: [ 'بنحمّل المطابقة… (3 من 3)', 'Loading the face matcher… (3 of 3)' ],
+    ready: [ 'الفحص جاهز.', 'The check is ready.' ]
+  };
+
+  function paintModel() {
+    var box = el('v-live-status');
+    if (!box || !st || !st.model) return;
+    var m = st.model;
+    if (m.state === 'failed') {
+      box.textContent = L('ملفات الفحص مش بتتحمّل. اتأكد من الاتصال.', 'The check could not download its model files. Check the connection.');
+      box.className = 'xs live-status err-text';
+    } else if (m.state === 'ready') {
+      box.textContent = L('الفحص جاهز.', 'The check is ready.');
+      box.className = 'xs muted live-status';
+    } else {
+      var t = MODEL_STEP[m.step] || MODEL_STEP.detector;
+      box.textContent = L(t[0], t[1]);
+      box.className = 'xs muted live-status';
+    }
+  }
+
+  function preloadModels() {
+    if (!st || st.step !== 'face') return;
+    st.model = { state: 'loading', step: 'detector' };
+    paintModel();
+    root.Face.loadCore(function (step) {
+      if (st && st.model && st.model.state === 'loading') { st.model.step = step; paintModel(); }
+    }).then(function () {
+      if (!st || st.step !== 'face' || !st.model) return;
+      st.model.state = 'ready';
+      paintModel();
+      maybeStartLive();
+    }).catch(function (e) {
+      if (!st || st.step !== 'face' || !st.model) return;
+      st.model.state = 'failed';
+      st.model.error = String((e && e.message) || e);
+      if (root.console && root.console.warn) root.console.warn('liveness model load failed:', st.model.error);
+      paintModel();
+      renderModelsFail();
+    });
+  }
+
+  function maybeStartLive() {
+    if (!st || st.step !== 'face' || st.live || st.liveResult) return;
+    if (!st.model || st.model.state !== 'ready') return;
+    if (st.camState !== 'live') return;
+    startLive();
+  }
+
   /* ---------- liveness: track the face while it moves ---------- */
   function startLive() {
     if (!st || st.step !== 'face' || st.live || st.camState !== 'live') return;
+    if (!st.model || st.model.state !== 'ready') return;
     // test hook: lets an automated run ask for one specific direction
     var forced = root.__LIVE_CHALLENGE__;
     var ch = (forced === 'left' || forced === 'right') ? { kind: 'turn', dir: forced } : pickChallenge();
     st.live = { challenge: ch, phase: 'wait', t0: Date.now(), frames: 0, miss: 0,
-                base: 0, peak: null, peakShot: null, last: null, stop: false, done: false,
-                size: 224, avgMs: 0 };
+                base: [], peak: null, peakShot: null, last: null, stop: false, done: false,
+                size: 224, avgMs: 0, errs: 0 };
+    // a watchdog that does not depend on a detection call coming back: if the
+    // engine stalls, the person still gets a message instead of silence
+    var lv0 = st.live;
+    lv0.watch = setTimeout(function () {
+      if (st && st.live === lv0 && !lv0.done) finishLive(lv0.frames ? 'TIMEOUT' : 'ENGINE');
+    }, LIVE.maxMs + 3000);
     paintLive();
     setTimeout(tickLive, 250);
   }
@@ -3142,8 +3225,10 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       againLive();
     }).catch(function (e) {
       if (!st || !st.live || st.live.stop) return;
-      lv.err = (lv.err || 0) + 1;
-      if (lv.err >= 6 && isModelError(e)) return finishLive('MODELS_FAILED');
+      lv.errs = (lv.errs || 0) + 1;
+      // a model that is not there is not a slow engine: say so sooner
+      if (isModelError(e) && lv.errs >= 2) return finishLive('MODELS_FAILED');
+      if (lv.errs >= 4) return finishLive('ENGINE');
       againLive();
     });
   }
@@ -3161,14 +3246,21 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     var mag = Math.abs(g.yaw);
     var sign = g.yaw < 0 ? -1 : 1;
     if (lv.phase === 'wait') {
-      if (mag <= LIVE.yawBase) {
-        if (++lv.base >= 2) { lv.phase = 'turn'; lv.baseline = g.yaw; }
-      } else lv.base = 0;
+      // three samples of a face, whatever its resting angle: a face that sits at
+      // 0.15 because of the lens or the way the phone is held is not a failure
+      lv.base.push(g.yaw);
+      if (lv.base.length >= 3) {
+        var sorted = lv.base.slice().sort(function (a, b) { return a - b; });
+        lv.baseline = sorted[Math.floor(sorted.length / 2)];
+        lv.phase = 'turn';
+      }
       return;
     }
+    var base = lv.baseline || 0;
     if (lv.phase === 'turn') {
       var want = lv.challenge.dir === 'right' ? -1 : 1;
-      var need = sign === want ? LIVE.yawTurn : LIVE.yawTurnOther;
+      // the turn is measured from where this face sits, not from zero
+      var need = (sign === want ? LIVE.yawTurn : LIVE.yawTurnOther) + Math.abs(base);
       if (mag >= need) {
         lv.dir = sign;
         lv.peak = { yaw: g.yaw, at: Date.now() - lv.t0 };
@@ -3180,7 +3272,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     }
     if (lv.phase === 'return') {
       if (lv.peak && Math.abs(g.yaw) > Math.abs(lv.peak.yaw)) lv.peak = { yaw: g.yaw, at: Date.now() - lv.t0 };
-      if (mag <= LIVE.returnBase) { lv.returned = true; finishLive(null); }
+      if (mag <= Math.max(LIVE.returnBase, Math.abs(base) + 0.04)) { lv.returned = true; finishLive(null); }
     }
   }
 
@@ -3200,6 +3292,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     if (!lv || lv.done) return;
     lv.done = true;
     lv.stop = true;
+    if (lv.watch) { clearTimeout(lv.watch); lv.watch = null; }
     var summary = liveSummary(lv, reason);
     st.liveResult = summary;
     if (reason === 'MODELS_FAILED') { stopCam(); renderModelsFail(); return; }
@@ -3371,7 +3464,8 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
   function captureHtml(isFace) {
     return '<div class="cam-wrap" id="v-wrap"><video id="vcam" autoplay muted playsinline></video>' +
       '<div class="cam-guide ' + (isFace ? 'face-guide' : 'card-guide') + '"></div></div>' +
-      (isFace ? '<div class="live-instr" id="v-live-instr"></div>' +
+      (isFace ? '<div class="xs muted live-status" id="v-live-status"></div>' +
+        '<div class="live-instr" id="v-live-instr"></div>' +
         '<div class="live-meter"><div class="live-bar" id="v-live-bar"></div></div>' +
         '<div class="xs muted live-hint" id="v-live-hint"></div>' : '') +
       '<div class="xs muted mt8" id="v-cam-note"></div>' +
@@ -3427,9 +3521,9 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
 
   function renderFace() {
     st.step = 'face';
-    // kick the model load off now: if it cannot load, the person hears about it while
-    // they are still getting into position, not after the challenge has run
-    root.Face.load().catch(function () { if (st && st.step === 'face') renderModelsFail(); });
+    // staged load with a visible stage line; the turn starts as soon as the two
+    // nets it needs are in, without waiting for the 6 MB matcher
+    preloadModels();
     st.live = null;
     st.liveResult = null;
     st.liveShot = null;
