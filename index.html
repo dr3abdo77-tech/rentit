@@ -2593,7 +2593,6 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       }),
       stats: api.stats(db), today: api.cairoToday(),
       users: db.users.filter(function (u) { return u.role !== 'admin'; }).map(publicUser),
-      demoAccounts: []
     };
   }
 
@@ -2778,10 +2777,6 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       var pr = api.createPayoutRun(db, Object.assign({}, body, { actorId: user.id }));
       return pr.ok ? ok(pr) : bad(400, pr);
     }
-    if (path === '/admin/reset' && method === 'POST') {
-      if (!user || user.role !== 'admin') return bad(403, { ok: false, code: 'FORBIDDEN' });
-      return ok({ ok: true });
-    }
     return bad(404, { ok: false, code: 'NO_ROUTE' });
   }
 
@@ -2879,8 +2874,8 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       uploadPhoto: 'إضافة صورة', save: 'حفظ',
       cleanReturn: 'إرجاع سليم', damaged: 'تلف موثق', amount: 'المبلغ المخصوم (ج.م)',
       settle: 'تسوية التأمين', paySelected: 'تحويل المحدد', selectAll: 'تحديد الكل',
-      noEligible: 'مفيش مستحقات جاهزة للتحويل.', resetDemo: 'إعادة ضبط الديمو', resetWarn: 'ده هيرجع كل البيانات لحالتها الأصلية.',
-      needLogin: 'لازم تسجل دخول الأول.', demoAccounts: 'حسابات تجريبية', password: 'كلمة السر',
+      noEligible: 'مفيش مستحقات جاهزة للتحويل.',
+      needLogin: 'لازم تسجل دخول الأول.', password: 'كلمة السر',
       howItWorks: 'إزاي بيشتغل', faq: 'أسئلة شائعة', contact: 'اتصل بنا', terms: 'الشروط', depositPolicy: 'سياسة التأمين', cancelPolicy: 'سياسة الإلغاء',
       returned: 'اترجّع للمالك',
       ownerListing: 'قطعتي', noListings: 'مفيش قطع منشورة لسه.',
@@ -2972,8 +2967,8 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       uploadPhoto: 'Add photo', save: 'Save',
       cleanReturn: 'Clean return', damaged: 'Documented damage', amount: 'Retained amount (EGP)',
       settle: 'Settle deposit', paySelected: 'Pay selected', selectAll: 'Select all',
-      noEligible: 'No eligible earnings yet.', resetDemo: 'Reset demo data', resetWarn: 'This restores the original fixtures.',
-      needLogin: 'Please sign in first.', demoAccounts: 'Demo accounts', password: 'Password',
+      noEligible: 'No eligible earnings yet.',
+      needLogin: 'Please sign in first.', password: 'Password',
       howItWorks: 'How it works', faq: 'FAQ', contact: 'Contact', terms: 'Terms', depositPolicy: 'Deposit policy', cancelPolicy: 'Cancellation policy',
       returned: 'Returned for changes',
       ownerListing: 'My units', noListings: 'No units yet.',
@@ -5060,11 +5055,6 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       if (path === '/auth/login' && r.body && r.body.user) { local.user = Core.getUser(local.db, r.body.user.id); ls(USER_KEY, local.user.id); }
       if (path === '/auth/register' && r.body && r.body.user) { local.user = Core.getUser(local.db, r.body.user.id); ls(USER_KEY, local.user.id); }
       if (path === '/auth/logout') { local.user = null; ls(USER_KEY, null); }
-      if (path === '/admin/reset' && r.status === 200) {
-        local.db = Core.buildSeed();
-        ls(DB_KEY, local.db);
-        if (local.user) local.user = Core.getUser(local.db, local.user.id);
-      }
       return r.body;
     }
     var res = await fetch('/api' + path + buildQuery(query), {
@@ -5101,7 +5091,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     settle: function (id, b) { return call('POST', '/admin/orders/' + encodeURIComponent(id) + '/settle', b); },
     moderate: function (id, b) { return call('POST', '/admin/listings/' + encodeURIComponent(id) + '/moderate', b); },
     payout: function (b) { return call('POST', '/admin/payouts', b); },
-    resetDemo: function () { return call('POST', '/admin/reset', { confirm: 'RESET' }); },
+
     login: function (b) { return call('POST', '/auth/login', b); },
     register: function (b) { return call('POST', '/auth/register', b); },
     scanOrder: function (id, b) { return call('POST', '/orders/' + id + '/scan', b); },
@@ -5608,7 +5598,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     var title = I.pick(c, 'title');
     var reviews = d.reviews.map(function (r) {
       return '<div class="review"><div class="row" style="gap:6px"><span class="stars">' + '★'.repeat(r.stars) + '☆'.repeat(5 - r.stars) + '</span>' +
-        (r.sample ? '<span class="sample-tag">' + (I.lang === 'ar' ? 'محتوى تجريبي' : 'demo content') + '</span>' : '') + '</div>' +
+        '</div>' +
         '<div class="small">' + esc(I.pick(r, 'text')) + '</div></div>';
     }).join('');
 
@@ -5715,8 +5705,8 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       en: ['FAQ', 'Is the money real? No. This is a prototype build; no amount is ever charged or transferred. Can I book a product type instead of a unit? No, a booking always pins one physical unit. What if the dates are taken? The server rejects the booking and asks you to pick other dates; it never substitutes a unit. When is the deposit released? After inspection, and only documented damage with photos is retained.']
     },
     contact: {
-      ar: ['اتصل بنا', 'ده نموذج مشروع تخرج، فمفيش دعم عملاء حقيقي. للاستفسار عن المشروع: فريق أجرها — demo@rentit.example.'],
-      en: ['Contact', 'This is a graduation project prototype, so there is no real customer support. Project contact: Rentit team — demo@rentit.example.']
+      ar: ['اتصل بنا', 'ده نموذج مشروع تخرج، فمفيش دعم عملاء حقيقي. للاستفسار عن المشروع: فريق أجرها — hello@rentit-eg.com.'],
+      en: ['Contact', 'This is a graduation project prototype, so there is no real customer support. Project contact: Rentit team — hello@rentit-eg.com.']
     },
     terms: {
       ar: ['الشروط', 'النسخة دي للعرض الأكاديمي فقط. مفيش تعاقد إيجار حقيقي، ولا التزام مالي، ولا نقل حيازة فعلي. كل البيانات تجريبية.'],
@@ -6260,8 +6250,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         '<a class="btn" href="#/">' + esc(I.t('browse')) + '</a></div>';
     }
     var tab = state.adminTab;
-    var head = '<div class="between"><h1 style="font-size:22px">' + esc(t('adminTitle')) + '</h1>' +
-      '<button class="btn btn-ghost btn-sm" data-act="reset-demo">' + esc(t('resetDemo')) + '</button></div>' +
+    var head = '<div class="between"><h1 style="font-size:22px">' + esc(t('adminTitle')) + '</h1></div>' +
       '<div class="kpis mt16">' +
       '<div class="kpi"><div class="v">' + o.stats.live + '</div><div class="l">' + esc(I.lang === 'ar' ? 'طلبات جارية' : 'Live orders') + '</div></div>' +
       '<div class="kpi"><div class="v">' + o.stats.pendingReview + '</div><div class="l">' + esc(I.lang === 'ar' ? 'تحت المراجعة' : 'Pending review') + '</div></div>' +
@@ -6971,12 +6960,6 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       });
       var prr = await API.payout({ ownerId: ownerId, earningIds: ids });
       if (prr.ok) { U.toast(prr.payout.code); render(); } else U.toast(I.err(prr.code), true);
-      return;
-    }
-    if (act === 'reset-demo') {
-      if (!confirm(I.t('resetWarn'))) return;
-      var rs = await API.resetDemo();
-      if (rs.ok) { U.toast(I.lang === 'ar' ? 'اتضبطت' : 'Reset done'); render(); }
       return;
     }
     if (act === 'open-rail') { var rail = document.getElementById('rail'); if (rail) rail.classList.add('open'); return; }
