@@ -544,6 +544,10 @@ html[lang="en"] .hero h1{max-width:20ch}
 .verdict.ok{background:#e8f7ee;border-color:#b7e4c7;color:#14532d}
 .verdict.bad{background:#fdecec;border-color:#f5c2c2;color:#7f1d1d}
 .shot img{width:100%;border-radius:10px;display:block;border:1px solid var(--line)}
+.live-instr{margin-top:10px;font-size:14px;font-weight:700;line-height:1.55;color:var(--ink)}
+.live-meter{margin-top:8px;height:10px;border-radius:999px;background:var(--bg);border:1px solid var(--line);overflow:hidden}
+.live-bar{height:100%;width:0;background:var(--amber);transition:width .12s linear}
+.live-hint{margin-top:6px}
 
 /* ---------- category strip: fit all twelve at desktop widths ---------- */
 @media (min-width:1280px){
@@ -1805,6 +1809,22 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     return { ok: true, order: o };
   }
 
+  // the liveness record is the only evidence that a live person was in front of
+  // the camera, so keep it to a small, fixed shape whatever the client sends
+  function cleanLiveness(v) {
+    if (!v || typeof v !== 'object') return null;
+    var status = (v.status === 'passed' || v.status === 'failed' || v.status === 'skipped_upload') ? v.status : null;
+    if (!status) return null;
+    return {
+      status: status,
+      challenge: (v.challenge === 'left' || v.challenge === 'right') ? v.challenge : null,
+      frames: Math.max(0, Math.min(200, Number(v.frames) || 0)),
+      peakYaw: typeof v.peakYaw === 'number' && isFinite(v.peakYaw) ? Math.round(v.peakYaw * 1000) / 1000 : null,
+      ms: Math.max(0, Math.min(60000, Number(v.ms) || 0)),
+      reason: typeof v.reason === 'string' ? v.reason.slice(0, 24) : null
+    };
+  }
+
   function submitVerification(db, req) {
     var u = api.getUser(db, req.userId);
     if (!u) return api.err('NOT_FOUND');
@@ -1812,6 +1832,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     u.verify = { status: 'pending', idPhoto: req.idPhoto, facePhoto: req.facePhoto,
       idSource: req.idSource === 'upload' ? 'upload' : 'live',
       faceSource: req.faceSource === 'upload' ? 'upload' : 'live',
+      liveness: cleanLiveness(req.liveness),
       submittedAt: api.nowISO(), reviewedAt: null, reviewedBy: null, note: null };
     audit(db, u.id, 'verification_submitted', u.id, null);
     return { ok: true, verify: u.verify };
@@ -1836,7 +1857,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         return { id: u.id, nameAr: u.nameAr, nameEn: u.nameEn, role: u.role,
           submittedAt: u.verify.submittedAt, idPhoto: u.verify.idPhoto, facePhoto: u.verify.facePhoto,
           idSource: u.verify.idSource || 'live', faceSource: u.verify.faceSource || 'live',
-          matchDistance: u.verify.matchDistance };
+          matchDistance: u.verify.matchDistance, liveness: u.verify.liveness || null };
       });
   }
 
@@ -1872,6 +1893,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         idSource: req.idSource === 'upload' ? 'upload' : 'live',
         faceSource: req.faceSource === 'upload' ? 'upload' : 'live',
         matchDistance: typeof req.matchDistance === 'number' ? req.matchDistance : null,
+        liveness: cleanLiveness(req.liveness),
         submittedAt: api.nowISO(), reviewedAt: null, reviewedBy: null, note: null }
     };
     db.users.push(u);
@@ -2086,7 +2108,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     if (path === '/verify' && method === 'POST') {
       if (!user) return bad(401, { ok: false, code: 'AUTH_REQUIRED' });
       var vr = api.submitVerification(db, { userId: user.id, idPhoto: body.idPhoto, facePhoto: body.facePhoto,
-        idSource: body.idSource, faceSource: body.faceSource });
+        idSource: body.idSource, faceSource: body.faceSource, liveness: body.liveness });
       return vr.ok ? ok(vr) : bad(400, vr);
     }
     if (/^\/admin\/verify\/[^/]+$/.test(path) && method === 'POST') {
@@ -2734,10 +2756,17 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
 })(typeof self !== 'undefined' ? self : this);
 
 /* ==== face.js ==== */
-/* On-device 1:1 face comparison, no network at runtime.
+/* On-device face work, no network at runtime.
    Model: face-api.js 0.22.2 (TensorFlow.js) with tinyFaceDetector,
    faceLandmark68Net and faceRecognitionNet, loaded from /models (6.7 MB).
-   It compares the live capture to the ID photo. It is not a liveness check. */
+
+   describe()    one 128-d descriptor for a still image (the ID photo, the
+                 captured live frame).
+   landmarks()   the 68 landmark points for a video frame, cheap enough to run
+                 several times a second while the person moves.
+   geometry()    yaw / roll / eye-openness from those points; this is what the
+                 liveness challenge in verify.js measures, so a printed photo
+                 or a still image has nothing to measure. */
 (function (root) {
   'use strict';
 
@@ -2768,58 +2797,124 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     });
   }
 
-  function describe(source) {
+  function detector(inputSize, scoreThreshold) {
+    return new faceapi.TinyFaceDetectorOptions({
+      inputSize: inputSize || 416,
+      scoreThreshold: scoreThreshold || 0.4
+    });
+  }
+
+  function boxOf(det) {
+    var b = det.box || det;
+    return { x: b.x, y: b.y, width: b.width, height: b.height };
+  }
+
+  function describe(source, inputSize) {
     return toElement(source).then(function (el) {
       return load().then(function () {
-        return faceapi.detectSingleFace(el, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.4 }))
-          .withFaceLandmarks().withFaceDescriptor();
+        return faceapi.detectSingleFace(el, detector(inputSize)).withFaceLandmarks().withFaceDescriptor();
       });
     }).then(function (det) {
       if (!det) return { ok: false, reason: 'NO_FACE' };
-      return { ok: true, descriptor: Array.from(det.descriptor), score: det.detection.score };
+      return { ok: true, descriptor: Array.from(det.descriptor), score: det.detection.score, box: boxOf(det.detection) };
     });
+  }
+
+  // landmarks only, on a live <video>: the liveness loop calls this every ~130 ms
+  function landmarks(el, inputSize) {
+    return load().then(function () {
+      return faceapi.detectSingleFace(el, detector(inputSize || 224, 0.35)).withFaceLandmarks();
+    }).then(function (det) {
+      if (!det) return { ok: false, reason: 'NO_FACE' };
+      return {
+        ok: true,
+        points: det.landmarks.positions.map(function (p) { return { x: p.x, y: p.y }; }),
+        score: det.detection.score,
+        box: boxOf(det.detection)
+      };
+    });
+  }
+
+  function dist(a, b) { var dx = a.x - b.x, dy = a.y - b.y; return Math.sqrt(dx * dx + dy * dy) || 0.0001; }
+  function mid(a, b) { return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; }
+  function eyeOpen(p, i) {
+    return (dist(p[i + 1], p[i + 5]) + dist(p[i + 2], p[i + 4])) / (2 * dist(p[i], p[i + 3]));
+  }
+
+  /* yaw: how far the nose tip sits from the midpoint between the eyes, in units
+     of the distance between the eyes. Facing the camera it stays near 0; a head
+     turned far enough to show the side of the face pushes it past 0.18. The sign
+     says which way (on a front camera, negative is the person's own right). */
+  function geometry(p) {
+    var eyeA = mid(p[36], p[39]), eyeB = mid(p[42], p[45]);
+    var eyes = mid(eyeA, eyeB);
+    var iod = dist(eyeA, eyeB);
+    var jawA = dist(p[30], p[0]), jawB = dist(p[30], p[16]);
+    return {
+      yaw: (p[30].x - eyes.x) / iod,
+      jawYaw: (jawA - jawB) / (jawA + jawB),
+      roll: Math.atan2(eyeB.y - eyeA.y, eyeB.x - eyeA.x) * 180 / Math.PI,
+      ear: (eyeOpen(p, 36) + eyeOpen(p, 42)) / 2,
+      iod: iod
+    };
+  }
+
+  function compareDescriptors(a, b) {
+    var d = faceapi.euclideanDistance(a, b);
+    // face-api's own recommendation for faceRecognitionNet descriptors
+    var THRESHOLD = 0.6;
+    return {
+      ok: true,
+      distance: d,
+      match: d < THRESHOLD,
+      threshold: THRESHOLD,
+      confidence: Math.max(0, Math.min(1, (1 - d / 1.2)))
+    };
   }
 
   function compare(idSource, liveSource) {
     return Promise.all([describe(idSource), describe(liveSource)]).then(function (r) {
       if (!r[0].ok) return { ok: false, reason: 'NO_FACE_ID' };
       if (!r[1].ok) return { ok: false, reason: 'NO_FACE_LIVE' };
-      var dist = faceapi.euclideanDistance(r[0].descriptor, r[1].descriptor);
-      // face-api's own recommendation for faceRecognitionNet descriptors
-      var THRESHOLD = 0.6;
-      return {
-        ok: true,
-        distance: dist,
-        match: dist < THRESHOLD,
-        threshold: THRESHOLD,
-        confidence: Math.max(0, Math.min(1, (1 - dist / 1.2))),
-        idScore: r[0].score,
-        liveScore: r[1].score
-      };
+      var res = compareDescriptors(r[0].descriptor, r[1].descriptor);
+      res.idScore = r[0].score;
+      res.liveScore = r[1].score;
+      return res;
     });
   }
 
-  root.Face = { load: load, describe: describe, compare: compare };
+  root.Face = { load: load, describe: describe, landmarks: landmarks, geometry: geometry,
+                compare: compare, compareDescriptors: compareDescriptors, toElement: toElement };
   if (typeof module !== 'undefined' && module.exports) module.exports = root.Face;
 })(typeof self !== 'undefined' ? self : this);
 
 /* ==== verify.js ==== */
-/* Signup identity step: ID card photo, then a face photo, then an on-device
-   1:1 comparison that decides whether registration continues.
+/* Signup identity step: ID card photo, then a liveness challenge, then an
+   on-device 1:1 comparison against the ID photo that decides whether
+   registration continues.
+
+   The liveness challenge: the person is asked to turn their head a named way.
+   While they move, 68-point landmarks are read off the live video several times
+   a second and the nose-vs-eyes offset (yaw) is tracked. The check passes only
+   if the sequence really happened - facing the camera, a turn past the
+   threshold, then back to the camera - with enough frames and with the face
+   staying the same face from the turn to the end. A printed photo or a still
+   image on a screen never leaves the first phase, so it fails.
 
    Camera handling, in this order of preference:
    1. a real stream from a chosen camera (no facingMode hint on desktop, where it
       can make Chrome pick an IR/depth camera that renders as grain), frames waited
       for before the shutter is enabled, blank frames rejected;
    2. a clear message plus a device photo when there is no camera, the permission is
-      denied, or the stream never delivers a picture.
+      denied, or the stream never delivers a picture. An uploaded photo skips the
+      liveness challenge - it cannot prove anything - and the record says so.
 
    Every shot keeps the source it came from so the record can say «تصوير مباشر»
    or «صورة مرفوعة». */
 (function (root) {
   'use strict';
 
-  var st = null;          // { step, idShot, idSource, liveShot, faceSource, result, stream, camState, done }
+  var st = null;          // { step, idShot, idSource, idDesc, liveShot, faceSource, result, liveResult, stream, camState, done }
   var onDoneCb = null;
   var MAX_EDGE = 800;     // stored photos stay small enough for the JSON record and the browser's storage quota
   var camId = null;       // chosen deviceId, null = let the browser pick
@@ -2830,7 +2925,35 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
   function card(html) { el('modal-card').innerHTML = html; }
   function isTouch() { return !!(window.matchMedia && window.matchMedia('(pointer:coarse)').matches); }
 
+  /* ---------- the challenge ---------- */
+  var LIVE = {
+    frameMs: 130,       // one landmark pass per ~130 ms while the challenge runs
+    maxMs: 18000,       // a challenge that has not finished by then has failed
+    noFaceMs: 7000,     // no face at all for this long: say so instead of hanging
+    yawBase: 0.10,      // facing the camera
+    yawTurn: 0.18,      // a real turn in the direction that was asked for
+    yawTurnOther: 0.24, // a turn the other way still counts, at a wider angle
+    returnBase: 0.12,   // back to the camera closes the cycle
+    returnMs: 8000,     // budget to come back once the turn has been seen
+    consistency: 0.65   // descriptor drift allowed between the turn and the return
+  };
+
+  function pickChallenge() {
+    return { kind: 'turn', dir: Math.random() < 0.5 ? 'right' : 'left' };
+  }
+
+  var LIVE_MSG = {
+    NO_FACE: [ 'مش شايفين وشك. قرّب من الكاميرا، خلّي وشك جوّه البيضاوي، واستعمل نور كويس.',
+               'We cannot see your face. Move closer, keep your face inside the oval, and use good light.' ],
+    NO_MOVEMENT: [ 'مفيش حركة وش. الفحص محتاج تحرّك راسك ناحية الاتجاه اللي طلبه. صورة مطبوعة أو صورة ساكنة مش بتعدّي الفحص ده.',
+                   'No head movement. The check needs you to turn your head the way it asked. A printed photo or a still image cannot pass this check.' ],
+    FACE_CHANGED: [ 'الوش اتغيّر وسط الفحص. خلّي نفس الشخص قدام الكاميرا من الأول للآخر.',
+                    'The face changed during the check. Keep the same person in front of the camera throughout.' ],
+    CAMERA: [ 'الكاميرا اتقطعت وسط الفحص.', 'The camera stopped during the check.' ]
+  };
+
   function stopCam() {
+    if (st && st.live) { st.live.stop = true; }
     if (st && st.stream) { st.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); st.stream = null; }
     if (st) { st.camState = 'off'; st.track = null; }
   }
@@ -2846,6 +2969,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
 
   function camFail(code) {
     if (!st) return;
+    if (st.live) st.live.stop = true;
     if (st.stream) { st.stream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); st.stream = null; }
     st.camState = 'off';
     st.camCode = code;
@@ -2854,16 +2978,18 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
 
   function paint() {
     var wrap = el('v-wrap'), nocam = el('v-nocam'), shoot = el('v-shoot'), msg = el('v-nocam-msg'), note = el('v-cam-note');
-    if (!wrap || !shoot) return;
+    if (!wrap || !st) return;
     wrap.hidden = st.camState === 'off';
-    nocam.hidden = st.camState !== 'off';
-    shoot.disabled = st.camState !== 'live';
+    if (shoot) shoot.disabled = st.camState !== 'live';
     if (st.camState === 'off') {
       var m = MSG[st.camCode] || MSG.FAIL;
       if (msg) msg.textContent = L(m[0], m[1]) + ' ' + L('تقدر تكمّل بصورة من جهازك.', 'You can continue with a photo from this device.');
     }
+    if (nocam) nocam.hidden = st.camState !== 'off';
     if (note) {
-      if (st.camState === 'live' && st.camLabel) note.textContent = L('الكاميرا: ', 'Camera: ') + st.camLabel + (st.res ? ' · ' + st.res : '');
+      // the device label is a raw id on virtual cameras and noise on phones; only
+      // the resolution is worth showing, and only while the camera is live
+      if (st.camState === 'live') note.textContent = st.res ? L('الكاميرا شغالة · ', 'Camera live · ') + st.res : L('الكاميرا شغالة.', 'Camera live.');
       else if (st.camState === 'starting') note.textContent = L('بنفتح الكاميرا…', 'Opening the camera…');
       else note.textContent = '';
     }
@@ -2879,6 +3005,8 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         picker.value = camId || (cams[0] && cams[0].deviceId) || '';
       }
     }
+    // the liveness challenge starts itself once there is a picture to read
+    if (st.step === 'face' && st.camState === 'live' && !st.live && !st.liveResult) startLive();
   }
 
   function looksIR(label) { return /infra|\bir\b|depth|hello|windows hello|tof|thermal/i.test(label || ''); }
@@ -2914,7 +3042,6 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         st.track = tracks[0];
         var s = tracks[0].getSettings ? tracks[0].getSettings() : {};
         st.res = s.width && s.height ? s.width + '×' + s.height : '';
-        st.camLabel = (tracks[0].label || '').slice(0, 40);
         v.srcObject = stream;
         v.muted = true;
         v.setAttribute('playsinline', 'true');
@@ -2968,6 +3095,177 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     return cv.toDataURL('image/jpeg', 0.85);
   }
 
+  /* ---------- liveness: track the face while it moves ---------- */
+  function startLive() {
+    if (!st || st.step !== 'face' || st.live || st.camState !== 'live') return;
+    // test hook: lets an automated run ask for one specific direction
+    var forced = root.__LIVE_CHALLENGE__;
+    var ch = (forced === 'left' || forced === 'right') ? { kind: 'turn', dir: forced } : pickChallenge();
+    st.live = { challenge: ch, phase: 'wait', t0: Date.now(), frames: 0, miss: 0,
+                base: 0, peak: null, peakShot: null, last: null, stop: false, done: false,
+                size: 224, avgMs: 0 };
+    paintLive();
+    setTimeout(tickLive, 250);
+  }
+
+  function tickLive() {
+    if (!st || !st.live || st.live.stop) return;
+    var lv = st.live;
+    var spent = Date.now() - lv.t0;
+    if (lv.phase === 'return') {
+      if (lv.turnAt && Date.now() - lv.turnAt > LIVE.returnMs) return finishLive('NO_MOVEMENT');
+    } else if (spent > LIVE.maxMs) {
+      return finishLive(lv.phase === 'wait' ? 'NO_FACE' : 'NO_MOVEMENT');
+    }
+    var v = el('vcam');
+    if (!v || !v.videoWidth || v.readyState < 2) return againLive();
+    var t = Date.now();
+    root.Face.landmarks(v, lv.size).then(function (r) {
+      // a phone that cannot keep up gets a smaller detector instead of a slow check
+      lv.avgMs = lv.avgMs ? (lv.avgMs * 0.7 + (Date.now() - t) * 0.3) : (Date.now() - t);
+      if (lv.avgMs > 420 && lv.size > 160) lv.size = 160;
+      if (!st || !st.live || st.live.stop) return;
+      if (!r.ok) {
+        lv.miss++;
+        if (lv.miss * LIVE.frameMs > LIVE.noFaceMs) return finishLive('NO_FACE');
+        paintLive();
+        return againLive();
+      }
+      lv.miss = 0;
+      lv.frames++;
+      var g = root.Face.geometry(r.points);
+      lv.last = g;
+      stepLive(g);
+      paintLive();
+      againLive();
+    }).catch(function () { againLive(); });
+  }
+
+  function againLive() {
+    if (!st || !st.live || st.live.stop) return;
+    // a slow device gets at least as much idle time as it spends detecting, so the
+    // preview keeps painting and the page stays responsive
+    var pace = Math.max(LIVE.frameMs, Math.round(st.live.avgMs || 0));
+    setTimeout(tickLive, pace);
+  }
+
+  function stepLive(g) {
+    var lv = st.live;
+    var mag = Math.abs(g.yaw);
+    var sign = g.yaw < 0 ? -1 : 1;
+    if (lv.phase === 'wait') {
+      if (mag <= LIVE.yawBase) {
+        if (++lv.base >= 2) { lv.phase = 'turn'; lv.baseline = g.yaw; }
+      } else lv.base = 0;
+      return;
+    }
+    if (lv.phase === 'turn') {
+      var want = lv.challenge.dir === 'right' ? -1 : 1;
+      var need = sign === want ? LIVE.yawTurn : LIVE.yawTurnOther;
+      if (mag >= need) {
+        lv.dir = sign;
+        lv.peak = { yaw: g.yaw, at: Date.now() - lv.t0 };
+        lv.turnAt = Date.now();
+        lv.peakShot = grab();                 // evidence frame, at the top of the turn
+        lv.phase = 'return';
+      }
+      return;
+    }
+    if (lv.phase === 'return') {
+      if (lv.peak && Math.abs(g.yaw) > Math.abs(lv.peak.yaw)) lv.peak = { yaw: g.yaw, at: Date.now() - lv.t0 };
+      if (mag <= LIVE.returnBase) { lv.returned = true; finishLive(null); }
+    }
+  }
+
+  function liveSummary(lv, reason) {
+    return {
+      status: reason ? 'failed' : 'passed',
+      challenge: lv.challenge ? lv.challenge.dir : null,
+      frames: lv.frames,
+      peakYaw: lv.peak ? Math.round(lv.peak.yaw * 1000) / 1000 : null,
+      ms: Date.now() - lv.t0,
+      reason: reason || null
+    };
+  }
+
+  function finishLive(reason) {
+    var lv = st.live;
+    if (!lv || lv.done) return;
+    lv.done = true;
+    lv.stop = true;
+    var summary = liveSummary(lv, reason);
+    st.liveResult = summary;
+    if (reason) { stopCam(); renderLiveFail(reason, summary); return; }
+    paintLive();
+    // a short beat so the confirmation is seen, and so the frame that gets stored
+    // is the face back at the camera rather than the last frame of the turn
+    setTimeout(function () {
+      if (!st) return;
+      var finalShot = grab();
+      st.liveShot = finalShot;
+      st.faceSource = 'live';
+      stopCam();
+      if (!finalShot) { st.liveResult = liveSummary(lv, 'NO_FACE'); renderLiveFail('NO_FACE', st.liveResult); return; }
+      runCompare(finalShot, lv);
+    }, 450);
+  }
+
+  function runCompare(finalShot, lv) {
+    if (!st) return;
+    renderWorking();
+    Promise.all([idDescriptor(), root.Face.describe(finalShot, 320),
+                 lv.peakShot ? root.Face.describe(lv.peakShot, 320) : Promise.resolve(null)])
+      .then(function (r) {
+        var idDesc = r[0], liveDesc = r[1], peakDesc = r[2];
+        if (!idDesc) return { ok: false, reason: 'NO_FACE_ID' };
+        if (!liveDesc || !liveDesc.ok) return { ok: false, reason: 'NO_FACE_LIVE' };
+        var cmp = root.Face.compareDescriptors(idDesc, liveDesc.descriptor);
+        cmp.liveScore = liveDesc.score;
+        if (peakDesc && peakDesc.ok) {
+          cmp.turnDrift = root.Face.compareDescriptors(peakDesc.descriptor, liveDesc.descriptor).distance;
+          if (cmp.turnDrift > LIVE.consistency) {
+            st.liveResult.status = 'failed';
+            st.liveResult.reason = 'FACE_CHANGED';
+            return { ok: true, match: false, reason: 'FACE_CHANGED', distance: cmp.distance,
+                     threshold: cmp.threshold, confidence: cmp.confidence };
+          }
+        }
+        return cmp;
+      })
+      .then(function (res) { st.result = res; renderResult(); })
+      .catch(function (e) {
+        st.result = { ok: false, reason: String((e && e.message) || e) };
+        renderResult();
+      });
+  }
+
+  function paintLive() {
+    var lv = st && st.live;
+    var instr = el('v-live-instr'), bar = el('v-live-bar'), hint = el('v-live-hint');
+    if (!instr || !bar || !hint) return;
+    if (!lv) { instr.textContent = ''; hint.textContent = ''; bar.style.width = '0%'; return; }
+    var mag = lv.last ? Math.abs(lv.last.yaw) : 0;
+    var sign = lv.last && lv.last.yaw < 0 ? -1 : 1;
+    var want = lv.challenge.dir === 'right' ? -1 : 1;
+    var need = sign === want ? LIVE.yawTurn : LIVE.yawTurnOther;
+    var pct = lv.phase === 'wait' ? 0 : Math.min(100, Math.round(mag / need * 100));
+    if (lv.phase === 'return' && lv.peak) pct = Math.min(100, Math.round(Math.abs(lv.peak.yaw) / LIVE.yawTurn * 100));
+    var dir = lv.challenge.dir === 'right' ? L('يمينك', 'your right') : L('شمالك', 'your left');
+    if (lv.phase === 'wait') {
+      instr.textContent = L('خلّي وشك في النص واستنى لحظة…', 'Keep your face centred and wait a moment…');
+      hint.textContent = L('بنحضّر فحص الحركة.', 'Setting up the liveness check.');
+    } else if (lv.phase === 'turn') {
+      instr.textContent = L('لف وشك ناحية ' + dir + ' — حرّك راسك مش الموبايل.',
+        'Turn your head to ' + dir + ' — move your head, not the phone.');
+      hint.textContent = pct >= 100 ? L('تمام، كفاية كده. رجّع وشك.', 'Good, that is enough. Bring your face back.')
+        : L('حركة الوش: ' + pct + '٪ — كمّل.', 'Head turn: ' + pct + '% — keep going.');
+    } else if (lv.phase === 'return') {
+      instr.textContent = L('رجّع وشك للكاميرا تاني.', 'Bring your face back to the camera.');
+      hint.textContent = L('آخر خطوة.', 'Last step.');
+    }
+    bar.style.width = pct + '%';
+  }
+
   function readFile(file) {
     return new Promise(function (res, rej) {
       var r = new FileReader();
@@ -2993,23 +3291,42 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     });
   }
 
+  function idDescriptor() {
+    if (st.idDesc) return Promise.resolve(st.idDesc);
+    if (!st.idShot) return Promise.resolve(null);
+    return root.Face.describe(st.idShot).then(function (r) {
+      if (r && r.ok) st.idDesc = r.descriptor;
+      return st.idDesc || null;
+    }).catch(function () { return null; });
+  }
+
   function takeShot(shot, source) {
     if (!shot) return;
     if (st.step === 'id') {
-      st.idShot = shot; st.idSource = source;
+      st.idShot = shot; st.idSource = source; st.idDesc = null;
       stopCam();
       renderFace();
     } else if (st.step === 'face') {
       st.liveShot = shot; st.faceSource = source;
+      if (st.live) { st.live.stop = true; st.live = null; }
       stopCam();
+      // an uploaded photo proves nothing about a live person; the record says so
+      st.liveResult = { status: source === 'upload' ? 'skipped_upload' : 'passed', challenge: null,
+                        frames: 0, peakYaw: null, ms: 0, reason: null };
       renderWorking();
-      root.Face.compare(st.idShot, st.liveShot).then(function (res) {
-        st.result = res;
-        renderResult();
-      }).catch(function (e) {
-        st.result = { ok: false, reason: String((e && e.message) || e) };
-        renderResult();
-      });
+      Promise.all([idDescriptor(), root.Face.describe(shot)])
+        .then(function (r) {
+          if (!r[0]) return { ok: false, reason: 'NO_FACE_ID' };
+          if (!r[1].ok) return { ok: false, reason: 'NO_FACE_LIVE' };
+          var cmp = root.Face.compareDescriptors(r[0], r[1].descriptor);
+          cmp.liveScore = r[1].score;
+          return cmp;
+        })
+        .then(function (res) { st.result = res; renderResult(); })
+        .catch(function (e) {
+          st.result = { ok: false, reason: String((e && e.message) || e) };
+          renderResult();
+        });
     }
   }
 
@@ -3032,10 +3349,11 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
   function shell(inner, sub) {
     return '<div class="verify-modal" id="verify-modal">' +
       '<h3>' + L('التحقق من الهوية', 'Identity check') + '</h3>' +
-      '<p class="small muted">' + L('بنقارن صورة وشك بصورة البطاقة. ده مقارنة وش بوش، مش فحص إن الشخص حي.', 'We compare your face photo with the ID photo. This is a face-to-face comparison, not a liveness check.') + '</p>' +
+      '<p class="small muted">' + L('بنسجّل صورة البطاقة، وبعد كده بنطلب منك تحرّك وشك ونسجّل كام فريم أثناء الحركة، وبنقارن الوش الحيّ بصورة البطاقة. صورة مطبوعة أو صورة ساكنة مش بتعدّي الفحص ده.',
+        'We take the ID photo, then ask you to move your head while we capture several frames, and compare the live face with the ID photo. A printed photo or a still image does not pass this check.') + '</p>' +
       '<p class="xs muted mt8" id="v-privacy">' + privacyLine() + '</p>' +
       '<div class="verify-steps"><span class="' + (st.step === 'id' ? 'on' : '') + '">1 · ' + L('البطاقة', 'ID') + '</span>' +
-      '<span class="' + (st.step === 'face' ? 'on' : '') + '">2 · ' + L('وشك', 'Your face') + '</span>' +
+      '<span class="' + (st.step === 'face' ? 'on' : '') + '">2 · ' + L('الحركة والوش', 'Move and face') + '</span>' +
       '<span class="' + (st.step === 'result' ? 'on' : '') + '">3 · ' + L('النتيجة', 'Result') + '</span></div>' +
       inner + (sub ? '<p class="xs muted mt8">' + sub + '</p>' : '') + '</div>';
   }
@@ -3043,6 +3361,9 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
   function captureHtml(isFace) {
     return '<div class="cam-wrap" id="v-wrap"><video id="vcam" autoplay muted playsinline></video>' +
       '<div class="cam-guide ' + (isFace ? 'face-guide' : 'card-guide') + '"></div></div>' +
+      (isFace ? '<div class="live-instr" id="v-live-instr"></div>' +
+        '<div class="live-meter"><div class="live-bar" id="v-live-bar"></div></div>' +
+        '<div class="xs muted live-hint" id="v-live-hint"></div>' : '') +
       '<div class="xs muted mt8" id="v-cam-note"></div>' +
       '<select class="mt8" id="v-cam-pick" hidden></select>' +
       '<div class="panel mt12" id="v-nocam" hidden>' +
@@ -3052,13 +3373,16 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         '<button class="btn btn-ghost btn-block mt8" id="v-retry">' + L('جرّب الكاميرا تاني', 'Try the camera again') + '</button>' +
       '</div>' +
       '<div class="err mt12" id="v-err" hidden></div>' +
-      '<button class="btn btn-block mt12" id="v-shoot" disabled>' + (isFace ? L('صوّر وشك', 'Capture your face') : L('صوّر البطاقة', 'Capture the ID')) + '</button>' +
+      (isFace
+        ? '<p class="xs muted mt8">' + L('الفحص بيمشي لوحده: مش محتاج تدوس على زرار.', 'The check runs by itself: there is no button to press.') + '</p>'
+        : '<button class="btn btn-block mt12" id="v-shoot" disabled>' + L('صوّر البطاقة', 'Capture the ID') + '</button>') +
       '<button class="btn btn-ghost btn-block mt8" id="v-pick">' + L('أو اختار صورة من جهازك', 'Or choose a photo from this device') + '</button>' +
       '<input type="file" id="v-file" accept="image/*" hidden>';
   }
 
   function wireCapture() {
-    el('v-shoot').onclick = function () {
+    var shoot = el('v-shoot');
+    if (shoot) shoot.onclick = function () {
       var shot = grab();
       if (!shot) {
         showErr(L('الكاميرا لسه بتفتح أو الصورة مش واصلة. استنى لحظة، أو اختار صورة من جهازك.',
@@ -3069,7 +3393,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     };
     el('v-pick').onclick = pickFromDevice;
     el('v-pick2').onclick = pickFromDevice;
-    el('v-retry').onclick = function () { st.camCode = null; startCam(); };
+    el('v-retry').onclick = function () { st.camCode = null; st.live = null; st.liveResult = null; startCam(); };
     el('v-cam-pick').onchange = function () {
       camId = this.value || null;
       stopCam();
@@ -3093,9 +3417,16 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
 
   function renderFace() {
     st.step = 'face';
+    st.live = null;
+    st.liveResult = null;
+    st.liveShot = null;
+    st.faceSource = null;
+    st.result = null;
     card(shell(captureHtml(true),
-      L('خلّي وشك جوّه البيضاوي، في نور كويس، من غير نظارة شمس.', 'Keep your face inside the oval, in good light, without sunglasses.')));
+      L('خلّي وشك جوّه البيضاوي، في نور كويس، من غير نظارة شمس. هتسمع بعدها اتجاه تلفّ وشك ناحيته.',
+        'Keep your face inside the oval, in good light, without sunglasses. You will then be asked to turn your head a named way.')));
     wireCapture();
+    idDescriptor();                            // warm the ID descriptor while the camera opens
   }
 
   function renderWorking() {
@@ -3107,22 +3438,85 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     return src === 'upload' ? L('صورة مرفوعة', 'Uploaded photo') : L('تصوير مباشر', 'Live capture');
   }
 
+  function liveLabel(lv) {
+    if (!lv) return L('—', '—');
+    if (lv.status === 'passed') {
+      var dir = lv.challenge === 'right' ? L('يمين', 'right') : lv.challenge === 'left' ? L('شمال', 'left') : L('حركة', 'movement');
+      return L('نجح · لف ' + dir + ' · ' + lv.frames + ' فريم',
+               'passed · turned ' + dir + ' · ' + lv.frames + ' frames');
+    }
+    if (lv.status === 'skipped_upload') {
+      return L('متخطى — الصورة مرفوعة، مفيش دليل إن الوش حي', 'skipped — uploaded photo, nothing proves the face is live');
+    }
+    return L('فشل', 'failed');
+  }
+
+  function renderLiveFail(reason, summary) {
+    st.step = 'result';
+    var m = LIVE_MSG[reason] || LIVE_MSG.NO_MOVEMENT;
+    var pct = summary && summary.peakYaw !== null && summary.peakYaw !== undefined
+      ? Math.round(Math.abs(summary.peakYaw) / LIVE.yawTurn * 100) : 0;
+    var html = '<div class="verdict bad"><div class="b">' + L('فحص الحركة فشل', 'The liveness check failed') + '</div>' +
+      '<div class="small">' + L(m[0], m[1]) + '</div>' +
+      (summary && summary.frames
+        ? '<div class="xs mt8">' + L('اتصوّر ' + summary.frames + ' فريم · أقصى حركة ' + pct + '٪ من المطلوب',
+            summary.frames + ' frames captured · peak turn ' + pct + '% of what is needed') + '</div>' : '') +
+      '</div>' +
+      '<button class="btn btn-block mt12" id="v-retry-face">' + L('جرّب تاني', 'Try again') + '</button>' +
+      '<button class="btn btn-ghost btn-block mt8" id="v-pick3">' + L('أو كمّل بصورة من جهازك', 'Or continue with a photo from this device') + '</button>' +
+      '<input type="file" id="v-file" accept="image/*" hidden>';
+    card(shell(html));
+    el('v-retry-face').onclick = function () { renderFace(); };
+    el('v-pick3').onclick = pickFromDevice;
+    el('v-file').onchange = function () {
+      var f = this.files && this.files[0];
+      if (!f) return;
+      st.step = 'face';
+      if (!/^image\//.test(f.type)) { showErr(L('الملف ده مش صورة.', 'That file is not an image.')); return; }
+      readFile(f).then(shrink).then(function (d) { takeShot(d, 'upload'); })
+        .catch(function () { showErr(L('مقدرناش نقرا الصورة. جرّب صورة تانية.', 'We could not read that image. Try another one.')); });
+    };
+  }
+
   function renderResult() {
     st.step = 'result';
     var r = st.result || {};
-    var pass = !!(r.ok && r.match);
+    var lv = st.liveResult || {};
+    var livePass = lv.status === 'passed';
+    var liveSkipped = lv.status === 'skipped_upload';
+    var matchPass = !!(r.ok && r.match);
+    var pass = matchPass && (livePass || liveSkipped);
     var html = '<div class="two-col mt12">' +
       '<div class="shot"><img src="' + st.idShot + '" alt="ID"><div class="xs muted">' + L('صورة البطاقة', 'ID photo') + ' · ' + sourceLabel(st.idSource) + '</div></div>' +
       '<div class="shot"><img src="' + st.liveShot + '" alt="Face"><div class="xs muted">' + L('صورة وشك', 'Your face') + ' · ' + sourceLabel(st.faceSource) + '</div></div>' +
-      '</div>';
+      '</div>' +
+      '<div class="small mt8">' + L('فحص الحركة: ', 'Liveness: ') + '<b>' + liveLabel(lv) + '</b></div>';
     if (r.ok) {
+      var head;
+      if (r.reason === 'FACE_CHANGED') head = L(LIVE_MSG.FACE_CHANGED[0], LIVE_MSG.FACE_CHANGED[1]);
+      else if (pass) head = liveSkipped
+        ? L('الوش مطابق للبطاقة (من غير فحص حركة)', 'The face matches the ID (no liveness check)')
+        : L('الفحص عدّى: وش حي ومطابق للبطاقة', 'Passed: a live face that matches the ID');
+      else if (!matchPass && !livePass) head = L('الفحص فشل: الوش مش مطابق والحركة ما اتأكدتش', 'Failed: the face does not match and the movement was not confirmed');
+      else if (!matchPass) head = L('الوش مش مطابق للبطاقة', 'The face does not match the ID');
+      else head = L('الفحص فشل: مفيش دليل إن ده وش حي', 'Failed: nothing shows this is a live face');
       html += '<div class="verdict ' + (pass ? 'ok' : 'bad') + '">' +
-        '<div class="b">' + (pass ? L('الوش مطابق للبطاقة', 'The face matches the ID') : L('الوش مش مطابق للبطاقة', 'The face does not match the ID')) + '</div>' +
+        '<div class="b">' + head + '</div>' +
         '<div class="small">' + L('درجة التطابق: ', 'Match score: ') + Math.round((r.confidence || 0) * 100) + '% · ' +
-        L('المسافة: ', 'Distance: ') + (r.distance || 0).toFixed(3) + ' (' + L('الحد ', 'threshold ') + r.threshold + ')</div></div>';
+        L('المسافة: ', 'Distance: ') + (r.distance || 0).toFixed(3) + ' (' + L('الحد ', 'threshold ') + r.threshold + ')</div>';
+      if (liveSkipped) {
+        html += '<div class="xs mt8">' + L('الصورة مرفوعة، فمفيش دليل إن الوش حي. المراجعة هتشوف ده في الطلب.',
+          'The photo was uploaded, so nothing proves the face is live. The reviewer sees this on the request.') + '</div>';
+      }
+      html += '</div>';
     } else {
-      html += '<div class="verdict bad"><div class="b">' + L('مقدرناش نلاقي وش واضح', 'We could not find a clear face') + '</div>' +
-        '<div class="small">' + L('جرّب صورة تانية في نور أحسن ووشك واضح.', 'Try another photo in better light with your face clearly visible.') + '</div></div>';
+      var why = r.reason === 'NO_FACE_ID' ? L('مفيش وش واضح في صورة البطاقة. صوّر البطاقة تاني في نور أحسن.',
+          'No clear face in the ID photo. Capture the ID again in better light.')
+        : r.reason === 'FACE_CHANGED' ? L(LIVE_MSG.FACE_CHANGED[0], LIVE_MSG.FACE_CHANGED[1])
+        : L('مقدرناش نلاقي وش واضح في الصورة. جرّب صورة تانية في نور أحسن ووشك واضح.',
+            'We could not find a clear face in the photo. Try another photo in better light with your face clearly visible.');
+      html += '<div class="verdict bad"><div class="b">' + L('الفحص ما كملش', 'The check did not finish') + '</div>' +
+        '<div class="small">' + why + '</div></div>';
     }
     html += pass
       ? '<button class="btn btn-block mt12" id="v-done">' + L('كمّل التسجيل', 'Continue signup') + '</button>'
@@ -3136,11 +3530,12 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         if (onDoneCb) onDoneCb({
           idPhoto: st.idShot, facePhoto: st.liveShot,
           idSource: st.idSource, faceSource: st.faceSource,
-          distance: st.result.distance, score: st.result.confidence
+          distance: st.result.distance, score: st.result.confidence,
+          liveness: st.liveResult || null
         });
       };
     } else {
-      el('v-retry-face').onclick = function () { st.liveShot = null; st.faceSource = null; renderFace(); };
+      el('v-retry-face').onclick = function () { renderFace(); };
     }
   }
 
@@ -3151,14 +3546,20 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
 
   function start(cb) {
     onDoneCb = cb;
-    st = { step: 'id', idShot: null, idSource: null, liveShot: null, faceSource: null,
-           result: null, stream: null, track: null, camState: 'idle', camCode: null, res: '', camLabel: '', done: false };
+    st = { step: 'id', idShot: null, idSource: null, idDesc: null, liveShot: null, faceSource: null,
+           result: null, liveResult: null, live: null, stream: null, track: null,
+           camState: 'idle', camCode: null, res: '', camLabel: '', done: false };
     root.UI.modal('<div class="verify-modal"><p>' + L('بنفتح الكاميرا…', 'Opening the camera…') + '</p></div>');
     renderId();
   }
 
   function state() { return st; }
-  function reset() { stopCam(); st = null; onDoneCb = null; }
+  function reset() {
+    if (st && st.live) st.live.stop = true;
+    stopCam();
+    st = null;
+    onDoneCb = null;
+  }
 
   root.Verify = { start: start, state: state, reset: reset, stopCam: stopCam };
 })(typeof self !== 'undefined' ? self : this);
@@ -4351,6 +4752,17 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
           (x[0] === 'moderation' && o.pending.length ? ' (' + o.pending.length + ')' : '') + '</button>';
       }).join('') + '</div>';
 
+    function livenessLine(lv) {
+      var ar = I.lang === 'ar';
+      if (!lv) return ar ? 'مفيش سجل' : 'no record';
+      if (lv.status === 'passed') {
+        var dir = lv.challenge === 'right' ? (ar ? 'يمين' : 'right') : lv.challenge === 'left' ? (ar ? 'شمال' : 'left') : (ar ? 'حركة' : 'movement');
+        return ar ? ('نجح · لف ' + dir + ' · ' + lv.frames + ' فريم') : ('passed · turned ' + dir + ' · ' + lv.frames + ' frames');
+      }
+      if (lv.status === 'skipped_upload') return ar ? 'متخطى — صورة مرفوعة' : 'skipped — uploaded photo';
+      return ar ? ('فشل' + (lv.reason ? ' (' + lv.reason + ')' : '')) : ('failed' + (lv.reason ? ' (' + lv.reason + ')' : ''));
+    }
+
     if (tab === 'moderation') {
       var vq = (o.verifications || []).length
         ? '<div class="panel mt12" id="verify-queue"><h4>' + esc(I.lang === 'ar' ? 'تحقق الهوية' : 'Identity checks') + '</h4>' +
@@ -4363,7 +4775,8 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
                 (v.facePhoto ? '<div class="shot"><img src="' + esc(v.facePhoto) + '" alt="Face"><div class="xs muted">' + esc(I.lang === 'ar' ? 'الوش' : 'Face') + ' · ' + esc(v.faceSource === 'upload' ? (I.lang === 'ar' ? 'صورة مرفوعة' : 'uploaded photo') : (I.lang === 'ar' ? 'تصوير مباشر' : 'live capture')) + '</div></div>' : '') +
               '</div>' +
               '<div class="xs muted">' + esc(I.lang === 'ar' ? 'درجة التطابق: ' : 'Match score: ') +
-                esc(v.matchDistance === null || v.matchDistance === undefined ? '—' : (Math.round(Math.max(0, Math.min(1, 1 - v.matchDistance / 1.2)) * 100) + '% · ' + Number(v.matchDistance).toFixed(3))) + '</div></div>' +
+                esc(v.matchDistance === null || v.matchDistance === undefined ? '—' : (Math.round(Math.max(0, Math.min(1, 1 - v.matchDistance / 1.2)) * 100) + '% · ' + Number(v.matchDistance).toFixed(3))) + '</div>' +
+              '<div class="xs muted">' + esc(I.lang === 'ar' ? 'فحص الحركة: ' : 'Liveness: ') + esc(livenessLine(v.liveness)) + '</div></div>' +
               '<div class="row gap8">' +
                 '<button class="btn btn-sm" data-act="verify-ok" data-id="' + esc(v.id) + '">' + esc(I.lang === 'ar' ? 'تحقق' : 'Verify') + '</button>' +
                 '<button class="btn btn-ghost btn-sm" data-act="verify-no" data-id="' + esc(v.id) + '">' + esc(I.lang === 'ar' ? 'رفض' : 'Reject') + '</button>' +
@@ -4994,6 +5407,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         idSource: (App.faceShots || {}).idSource,
         faceSource: (App.faceShots || {}).faceSource,
         matchDistance: (App.faceShots || {}).distance,
+        liveness: (App.faceShots || {}).liveness,
         nameAr: (document.getElementById('rg-name') || {}).value,
         nameEn: (document.getElementById('rg-name') || {}).value,
         email: (document.getElementById('rg-email') || {}).value,
