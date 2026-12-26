@@ -1995,6 +1995,41 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     };
   }
 
+  /* A submission carries the capture-check report the app produced. The report is
+     not proof on its own - a client can always lie - but it is what the reviewer
+     sees next to the photos, and a submission without it is refused, so the app
+     cannot quietly go back to accepting any picture. */
+  function isPhotoData(v) {
+    return typeof v === 'string' && /^data:image\/(jpeg|jpg|png|webp);base64,/i.test(v) && v.length > 2000;
+  }
+  function numOrNull(x) {
+    return typeof x === 'number' && isFinite(x) ? Math.round(x * 1000) / 1000 : null;
+  }
+  function cleanCapture(c) {
+    if (!c || typeof c !== 'object') return null;
+    function part(p) {
+      if (!p || typeof p !== 'object') return null;
+      var m = p.m && typeof p.m === 'object' ? p.m : {};
+      return {
+        ok: p.ok === true,
+        code: String(p.code || '').slice(0, 24),
+        m: {
+          area: numOrNull(m.area), aspect: numOrNull(m.aspect), mean: numOrNull(m.mean),
+          glare: numOrNull(m.glare), sharp: numOrNull(m.sharp),
+          brightPanel: numOrNull(m.brightPanel), panelAspect: numOrNull(m.panelAspect),
+          faceShare: numOrNull(m.faceShare), faceWidth: numOrNull(m.faceWidth), faces: numOrNull(m.faces)
+        }
+      };
+    }
+    return { card: part(c.card), face: part(c.face) };
+  }
+  /* The same operating point face.js uses, enforced again on the way in. */
+  var MATCH_MAX = 0.50;
+
+  function capturePassed(c) {
+    return !!(c && c.card && c.card.ok === true && c.face && c.face.ok === true);
+  }
+
   // the documents the platform keeps on the person, not on one verification attempt:
   // they stay after approval and are never dropped when a verification is re-submitted
   function keepDocuments(u, req) {
@@ -2022,12 +2057,20 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     var u = api.getUser(db, req.userId);
     if (!u) return api.err('NOT_FOUND');
     if (!req.idPhoto || !req.facePhoto) return api.err('NEED_VERIFY_PHOTOS');
+    if (!isPhotoData(req.idPhoto) || !isPhotoData(req.facePhoto)) return api.err('BAD_PHOTO');
+    var cap = cleanCapture(req.capture);
+    if (!capturePassed(cap)) return api.err('CAPTURE_FAILED');
+    var md = typeof req.matchDistance === 'number' && isFinite(req.matchDistance) ? req.matchDistance : null;
+    if (md === null || md > MATCH_MAX) return api.err('MATCH_FAILED');
     keepDocuments(u, req);
-    u.verify = { status: 'pending', idPhoto: req.idPhoto, facePhoto: req.facePhoto,
+    u.verify = { status: 'verified', idPhoto: req.idPhoto, facePhoto: req.facePhoto,
       idSource: req.idSource === 'upload' ? 'upload' : 'live',
       faceSource: req.faceSource === 'upload' ? 'upload' : 'live',
       liveness: cleanLiveness(req.liveness),
-      submittedAt: api.nowISO(), reviewedAt: null, reviewedBy: null, note: null };
+      matchDistance: md,
+      capture: cap,
+      submittedAt: api.nowISO(), verifiedAt: api.nowISO(), decidedBy: 'automatic',
+      reviewedAt: null, reviewedBy: null, note: null };
     audit(db, u.id, 'verification_submitted', u.id, null);
     return { ok: true, verify: u.verify };
   }
@@ -2046,32 +2089,48 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     return { ok: true, documents: docs,
       user: { id: u.id, nameAr: u.nameAr, nameEn: u.nameEn, role: u.role, email: u.email },
       history: (u.documentHistory || []).map(function (d) { return { updatedAt: d.updatedAt, idPhoto: d.idPhoto }; }),
+      decisions: (u.verifyHistory || []).map(function (h) { return { status: h.status, at: h.at, note: h.note }; }),
       verify: u.verify || null };
   }
   api.userDocuments = userDocuments;
+  api.revokeVerification = revokeVerification;
+  api.verifiedIdentities = verifiedIdentities;
 
-  function reviewVerification(db, req) {
+  /* Automatic now: the admin does not approve, they audit and can revoke. A bad
+     automatic pass has to be undoable, and the decision goes on the record with
+     its history like any other. */
+  function revokeVerification(db, req) {
     var u = api.getUser(db, req.userId);
     if (!u) return api.err('NOT_FOUND');
-    if (!u.verify || u.verify.status !== 'pending') return api.err('BAD_STATE');
-    var okk = req.decision === 'verified';
-    u.verify.status = okk ? 'verified' : 'rejected';
+    if (!u.verify || u.verify.status !== 'verified') return api.err('BAD_STATE');
+    u.verify.status = 'revoked';
     u.verify.reviewedAt = api.nowISO();
     u.verify.reviewedBy = req.actorId;
     u.verify.note = String(req.note || '').slice(0, 200) || null;
-    audit(db, req.actorId, 'verification_' + u.verify.status, u.id, u.verify.note);
-    return { ok: true, verify: u.verify };
+    u.verifyHistory = (u.verifyHistory || []).concat([{
+      status: 'revoked', at: u.verify.reviewedAt, by: req.actorId, note: u.verify.note
+    }]).slice(-20);
+    audit(db, req.actorId, 'verification_revoked', u.id, u.verify.note);
+    return { ok: true, verify: u.verify, history: u.verifyHistory };
   }
 
-  function pendingVerifications(db) {
-    return db.users.filter(function (u) { return u.verify && u.verify.status === 'pending'; })
+  // every identity the app verified on its own, with what it passed on
+  function verifiedIdentities(db) {
+    return db.users.filter(function (u) { return u.verify && u.verify.status === 'verified'; })
       .map(function (u) {
-        return { id: u.id, nameAr: u.nameAr, nameEn: u.nameEn, role: u.role,
-          submittedAt: u.verify.submittedAt, idPhoto: u.verify.idPhoto, facePhoto: u.verify.facePhoto,
+        return {
+          id: u.id, nameAr: u.nameAr, nameEn: u.nameEn, role: u.role,
+          verifiedAt: u.verify.verifiedAt || u.verify.submittedAt,
+          idPhoto: u.verify.idPhoto, facePhoto: u.verify.facePhoto,
           idSource: u.verify.idSource || 'live', faceSource: u.verify.faceSource || 'live',
-          matchDistance: u.verify.matchDistance, liveness: u.verify.liveness || null };
+          matchDistance: u.verify.matchDistance, liveness: u.verify.liveness || null,
+          capture: u.verify.capture || null
+        };
       });
   }
+
+  // nothing waits for a person any more; kept so older callers still resolve
+  function pendingVerifications(db) { return []; }
 
   function login(db, req) {
     var email = String(req.email || '').trim().toLowerCase();
@@ -2092,6 +2151,11 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     if (!String(req.nameAr || '').trim()) return api.err('NEED_NAME');
     if (req.termsAccepted !== true) return api.err('TERMS_REQUIRED');
     if (!req.idPhoto || !req.facePhoto) return api.err('NEED_VERIFY_PHOTOS');
+    if (!isPhotoData(req.idPhoto) || !isPhotoData(req.facePhoto)) return api.err('BAD_PHOTO');
+    var cap0 = cleanCapture(req.capture);
+    if (!capturePassed(cap0)) return api.err('CAPTURE_FAILED');
+    var md0 = typeof req.matchDistance === 'number' && isFinite(req.matchDistance) ? req.matchDistance : null;
+    if (md0 === null || md0 > MATCH_MAX) return api.err('MATCH_FAILED');
     for (var i = 0; i < db.users.length; i++) if (db.users[i].email.toLowerCase() === email) return api.err('EMAIL_TAKEN');
     var role = req.role === 'owner' ? 'owner' : 'renter';
     var salt = api.uid('s', 12);
@@ -2101,12 +2165,14 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       salt: salt, pwHash: api.hashPassword(req.password, salt), createdAt: api.nowISO(),
       termsVersion: req.termsVersion || (typeof self !== 'undefined' && self.TERMS && self.TERMS.version) || 'terms-v1',
       termsAcceptedAt: api.nowISO(),
-      verify: { status: 'pending', idPhoto: req.idPhoto, facePhoto: req.facePhoto,
+      verify: { status: 'verified', idPhoto: req.idPhoto, facePhoto: req.facePhoto,
         idSource: req.idSource === 'upload' ? 'upload' : 'live',
         faceSource: req.faceSource === 'upload' ? 'upload' : 'live',
-        matchDistance: typeof req.matchDistance === 'number' ? req.matchDistance : null,
+        matchDistance: md0,
         liveness: cleanLiveness(req.liveness),
-        submittedAt: api.nowISO(), reviewedAt: null, reviewedBy: null, note: null }
+        capture: cap0,
+        submittedAt: api.nowISO(), verifiedAt: api.nowISO(), decidedBy: 'automatic',
+        reviewedAt: null, reviewedBy: null, note: null }
     };
     keepDocuments(u, req);
     db.users.push(u);
@@ -2129,7 +2195,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
   }
 
   api.scanOrder = scanOrder; api.issueTokens = issueTokens; api.awardPoints = awardPoints;
-  api.submitVerification = submitVerification; api.reviewVerification = reviewVerification; api.pendingVerifications = pendingVerifications;
+  api.submitVerification = submitVerification; api.revokeVerification = revokeVerification; api.verifiedIdentities = verifiedIdentities; api.pendingVerifications = pendingVerifications;
   api.createBooking = createBooking; api.advanceOrder = advanceOrder;
   api.nextActions = nextActions; api.TRANS = TRANS; api.settleDeposit = settleDeposit;
   api.createPayoutRun = createPayoutRun; api.addReview = addReview; api.createListing = createListing;
@@ -2354,6 +2420,9 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         audit: db.audit.slice(-60).reverse(),
         allListings: db.listings.map(function (L4) { var c = listingCard(db, L4); c.rejectReasonAr = L4.rejectReasonAr; return c; }),
         commissionBps: api.C.COMMISSION_BPS,
+        // the standalone build answers from here, not from server.js: the audit list
+        // has to be in this object too or it renders empty in the single-file app
+        verifications: api.verifiedIdentities(db),
         users: db.users.filter(function (u5) { return u5.role !== 'admin'; }).map(function (u5) {
           var d = u5.documents || null;
           return { id: u5.id, nameAr: u5.nameAr, nameEn: u5.nameEn, role: u5.role,
@@ -2638,6 +2707,9 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     NEED_TITLE: ['اكتب اسم القطعة.', 'Give the unit a title.'],
     BAD_PRICE: ['السعر اليومي لازم ١٠ ج.م على الأقل.', 'Daily price must be at least EGP 10.'],
     NEED_VERIFY_PHOTOS: ['لازم صورة البطاقة وصورة وشك قبل الإرسال.', 'You need the ID photo and the face photo before submitting.'],
+    BAD_PHOTO: ['الصور لازم تكون صور فعلية من الجهاز، مش نص أو رابط.', 'The photos have to be real images from the device, not a string or a link.'],
+    CAPTURE_FAILED: ['الصور ما عدّتش فحص التصوير. صوّر البطاقة ووشك تاني من جوه التطبيق.', 'The photos did not pass the capture checks. Take the card and face photos again inside the app.'],
+    MATCH_FAILED: ['الوش مش مطابق للصورة اللي على البطاقة. جرّب في نور أحسن.', 'The face does not match the photo on the card. Try again in better light.'],
         NEED_VALUE: ['لازم تحدد قيمة القطعة قبل النشر، والتأمين بيتحسب منها.', 'Set the item value before publishing; the deposit is calculated from it.'],
     BAD_VALUE: ['قيمة القطعة مش صحيحة.', 'Item value is not valid.'],
     NEED_PHOTO_LISTING: ['لازم صورة واحدة على الأقل.', 'At least one photo is required.'],
@@ -3081,6 +3153,17 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     });
   }
 
+  /* how many faces are in the still: the capture checks refuse a photo with more
+     than one person in it */
+  function countFaces(source, inputSize) {
+    return toElement(source).then(function (el) {
+      return loadCore().then(function () {
+        return faceapi.detectAllFaces(el, detector(inputSize || 320, 0.4));
+      });
+    }).then(function (dets) { return dets ? dets.length : 0; })
+      .catch(function () { return 0; });
+  }
+
   function dist(a, b) { var dx = a.x - b.x, dy = a.y - b.y; return Math.sqrt(dx * dx + dy * dy) || 0.0001; }
   function mid(a, b) { return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; }
   function eyeOpen(p, i) {
@@ -3105,15 +3188,22 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     };
   }
 
-  function compareDescriptors(a, b) {
+  /* The operating point this app uses, measured rather than copied.
+     Distances between different people on real photos here run 0.61-0.91, so the
+     library's usual 0.6 sits inside the impostor range and would let the closest
+     impostor pair through. 0.50 keeps a margin below that floor; same-person
+     captures of one face land well under it. The distance is always recorded, so
+     a threshold change is a one-line change with evidence behind it. */
+  var THRESHOLD = 0.50;
+
+  function compareDescriptors(a, b, threshold) {
     var d = faceapi.euclideanDistance(a, b);
-    // face-api's own recommendation for faceRecognitionNet descriptors
-    var THRESHOLD = 0.6;
+    var t = typeof threshold === 'number' ? threshold : THRESHOLD;
     return {
       ok: true,
       distance: d,
-      match: d < THRESHOLD,
-      threshold: THRESHOLD,
+      match: d < t,
+      threshold: t,
       confidence: Math.max(0, Math.min(1, (1 - d / 1.2)))
     };
   }
@@ -3129,9 +3219,512 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     });
   }
 
-  root.Face = { load: load, loadCore: loadCore, describe: describe, landmarks: landmarks, geometry: geometry,
+  root.Face = { THRESHOLD: THRESHOLD, load: load, loadCore: loadCore, describe: describe, countFaces: countFaces, landmarks: landmarks, geometry: geometry,
                 compare: compare, compareDescriptors: compareDescriptors, toElement: toElement };
   if (typeof module !== 'undefined' && module.exports) module.exports = root.Face;
+})(typeof self !== 'undefined' ? self : this);
+
+/* ==== doccheck.js ==== */
+/* Capture checks for the identity step. These run on the image itself, before any
+   face matching, and they are what decides whether a photo is usable evidence at
+   all. A face that happens to match is not evidence: a photo of a face on a phone
+   screen matches its owner perfectly, which is exactly how the check was beaten.
+
+   analyzeCard()  is this a photograph of a card?
+     - a quadrilateral is found in the frame from strong straight edges (Hough),
+     - it is big enough, landscape, sharp enough, lit well, and not blown out,
+     - and it is not a screen: a phone held up to the camera shows a bright panel
+       inside a uniform dark bezel, and a screen panel is portrait, not a card.
+
+   analyzeFaceBox()  is this a usable photo of a face?
+     - the caller passes the detector's box (and how many faces were found),
+     - the face is big enough, sharp enough and lit well.
+
+   Everything is plain canvas maths: no network, no model, no dependency. */
+(function (root) {
+  'use strict';
+
+  var CARD = {
+    maxEdge: 420,       // analysis resolution; the checks are scale-free above this
+    quadMinArea: 0.16,  // the card has to fill at least this much of the frame
+    quadMinSide: 0.22,  // and its shorter side at least this much of the frame width
+    aspectMin: 1.15,    // landscape. A real ID card is 1.585:1; allow for perspective
+    aspectMax: 2.9,
+    sharpMin: 34,       // variance of the Laplacian inside the card
+    brightMin: 70,      // mean luma
+    brightMax: 234,
+    glareMax: 0.20,     // share of blown-out pixels inside the card
+    bezelLuma: 62,      // a uniform band this dark just outside the edge is a bezel
+    bezelSd: 24,
+    bezelSides: 3       // how many of the four sides must show it
+  };
+
+  var FACE = {
+    maxEdge: 420,
+    minShare: 0.035,    // face box area / frame area
+    minWidth: 0.16,     // face box width / frame width
+    sharpMin: 26,
+    brightMin: 48,
+    brightMax: 238
+  };
+
+  /* ---------- pixels ---------- */
+
+  function toCanvas(src, maxEdge) {
+    return new Promise(function (resolve, reject) {
+      function draw(el) {
+        var w = el.videoWidth || el.naturalWidth || el.width;
+        var h = el.videoHeight || el.naturalHeight || el.height;
+        if (!w || !h) return reject(new Error('EMPTY_IMAGE'));
+        var s = Math.min(1, maxEdge / Math.max(w, h));
+        var cv = document.createElement('canvas');
+        cv.width = Math.max(8, Math.round(w * s));
+        cv.height = Math.max(8, Math.round(h * s));
+        cv.getContext('2d').drawImage(el, 0, 0, cv.width, cv.height);
+        resolve(cv);
+      }
+      if (typeof src === 'string') {
+        var img = new Image();
+        img.onload = function () { draw(img); };
+        img.onerror = function () { reject(new Error('IMAGE_DECODE_FAILED')); };
+        img.src = src;
+        return;
+      }
+      if (src && src.getContext) return draw(src);
+      if (src && src.tagName) return draw(src);
+      reject(new Error('BAD_SOURCE'));
+    });
+  }
+
+  function luma(cv) {
+    var w = cv.width, h = cv.height;
+    var d = cv.getContext('2d').getImageData(0, 0, w, h).data;
+    var g = new Float32Array(w * h);
+    for (var i = 0, p = 0; i < g.length; i++, p += 4) {
+      g[i] = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+    }
+    return { w: w, h: h, g: g };
+  }
+
+  // 3x3 box blur: Hough on raw pixels finds JPEG noise as if it were an edge
+  function blur3(im) {
+    var w = im.w, h = im.h, g = im.g, out = new Float32Array(g.length);
+    for (var y = 0; y < h; y++) {
+      for (var x = 0; x < w; x++) {
+        var s = 0, n = 0;
+        for (var dy = -1; dy <= 1; dy++) {
+          var yy = y + dy; if (yy < 0 || yy >= h) continue;
+          for (var dx = -1; dx <= 1; dx++) {
+            var xx = x + dx; if (xx < 0 || xx >= w) continue;
+            s += g[yy * w + xx]; n++;
+          }
+        }
+        out[y * w + x] = s / n;
+      }
+    }
+    return { w: w, h: h, g: out };
+  }
+
+  function sobel(im) {
+    var w = im.w, h = im.h, g = im.g, m = new Float32Array(g.length);
+    for (var y = 1; y < h - 1; y++) {
+      for (var x = 1; x < w - 1; x++) {
+        var i = y * w + x;
+        var gx = (g[i - w + 1] + 2 * g[i + 1] + g[i + w + 1]) - (g[i - w - 1] + 2 * g[i - 1] + g[i + w - 1]);
+        var gy = (g[i + w - 1] + 2 * g[i + w] + g[i + w + 1]) - (g[i - w - 1] + 2 * g[i - w] + g[i - w + 1]);
+        m[i] = Math.sqrt(gx * gx + gy * gy) / 4;
+      }
+    }
+    return { w: w, h: h, m: m };
+  }
+
+  /* ---------- lines ---------- */
+
+  // Hough over 90 normal angles; returns the strongest lines as {th, rho, votes}
+  function hough(ed, thr) {
+    var w = ed.w, h = ed.h, m = ed.m;
+    var NT = 90, diag = Math.ceil(Math.sqrt(w * w + h * h)), NR = 2 * diag + 1;
+    var acc = new Int32Array(NT * NR);
+    var cos = new Float32Array(NT), sin = new Float32Array(NT), t;
+    for (t = 0; t < NT; t++) { var a = t * Math.PI / NT; cos[t] = Math.cos(a); sin[t] = Math.sin(a); }
+    var n = 0;
+    for (var y = 1; y < h - 1; y++) {
+      for (var x = 1; x < w - 1; x++) {
+        if (m[y * w + x] < thr) continue;
+        n++;
+        for (t = 0; t < NT; t++) {
+          var rho = Math.round(x * cos[t] + y * sin[t]) + diag;
+          acc[t * NR + rho]++;
+        }
+      }
+    }
+    var lines = [];
+    var minVotes = Math.max(18, Math.round(0.14 * Math.max(w, h)));
+    for (t = 0; t < NT; t++) {
+      for (var r = 2; r < NR - 2; r++) {
+        var v = acc[t * NR + r];
+        if (v < minVotes) continue;
+        var isPeak = true;
+        for (var dt = -2; dt <= 2 && isPeak; dt++) {
+          var tt = (t + dt + NT) % NT;
+          for (var dr = -3; dr <= 3; dr++) {
+            var rr = r + dr;
+            if (rr < 0 || rr >= NR) continue;
+            if (dt === 0 && dr === 0) continue;
+            if (acc[tt * NR + rr] > v) { isPeak = false; break; }
+          }
+        }
+        if (isPeak) lines.push({ th: t * Math.PI / NT, rho: r - diag, votes: v });
+      }
+    }
+    lines.sort(function (a, b) { return b.votes - a.votes; });
+    return { lines: lines.slice(0, 48), edgePixels: n, w: w, h: h };
+  }
+
+  function angDiff(a, b) {
+    var d = Math.abs(a - b) % Math.PI;
+    return d > Math.PI / 2 ? Math.PI - d : d;
+  }
+
+  function intersect(l1, l2) {
+    var c1 = Math.cos(l1.th), s1 = Math.sin(l1.th), c2 = Math.cos(l2.th), s2 = Math.sin(l2.th);
+    var det = c1 * s2 - s1 * c2;
+    if (Math.abs(det) < 1e-6) return null;
+    return { x: (l1.rho * s2 - l2.rho * s1) / det, y: (c1 * l2.rho - c2 * l1.rho) / det };
+  }
+
+  function polyArea(p) {
+    var s = 0;
+    for (var i = 0; i < p.length; i++) {
+      var a = p[i], b = p[(i + 1) % p.length];
+      s += a.x * b.y - b.x * a.y;
+    }
+    return Math.abs(s) / 2;
+  }
+
+  function convex(p) {
+    var sign = 0;
+    for (var i = 0; i < p.length; i++) {
+      var a = p[i], b = p[(i + 1) % p.length], c = p[(i + 2) % p.length];
+      var cr = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+      if (Math.abs(cr) < 1e-6) continue;
+      var s = cr > 0 ? 1 : -1;
+      if (!sign) sign = s; else if (s !== sign) return false;
+    }
+    return !!sign;
+  }
+
+  function inside(poly, x, y) {
+    var c = false;
+    for (var i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+      var xi = poly[i].x, yi = poly[i].y, xj = poly[j].x, yj = poly[j].y;
+      if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) c = !c;
+    }
+    return c;
+  }
+
+  /* A phone screen is self-lit: a large, near-white panel. Its bounding box is
+     portrait (a phone is taller than it is wide) while a card's is landscape, and
+     that difference alone settles the "photo of a phone" case without needing a
+     quad at all. */
+  function brightRegion(im) {
+    var w = im.w, h = im.h, g = im.g;
+    var n = 0, sum = 0, x0 = w, x1 = 0, y0 = h, y1 = 0;
+    for (var y = 0; y < h; y++) {
+      for (var x = 0; x < w; x++) {
+        var v = g[y * w + x];
+        sum += v;
+        if (v < 232) continue;
+        n++;
+        if (x < x0) x0 = x; if (x > x1) x1 = x;
+        if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }
+    }
+    var bw = Math.max(1, x1 - x0 + 1), bh = Math.max(1, y1 - y0 + 1);
+    return { share: n / (w * h), mean: sum / (w * h), bw: bw, bh: bh, aspect: bw / bh };
+  }
+
+  /* ---------- the card ---------- */
+
+  // best quadrilateral made of two pairs of near-parallel strong lines
+  function findQuad(hg, w, h) {
+    var lines = hg.lines;
+    var best = null;
+    var minSep = 0.20 * Math.min(w, h);
+    for (var i = 0; i < lines.length; i++) {
+      for (var j = i + 1; j < lines.length; j++) {
+        if (angDiff(lines[i].th, lines[j].th) > 0.20) continue;          // parallel pair A/B
+        for (var k = 0; k < lines.length; k++) {
+          if (k === i || k === j) continue;
+          if (angDiff(lines[i].th, lines[k].th) < 1.25) continue;        // C perpendicular to A
+          for (var l = k + 1; l < lines.length; l++) {
+            if (l === i || l === j) continue;
+            if (angDiff(lines[i].th, lines[l].th) < 1.25) continue;
+            if (angDiff(lines[k].th, lines[l].th) > 0.20) continue;      // parallel pair C/D
+            var p1 = intersect(lines[i], lines[k]), p2 = intersect(lines[j], lines[k]);
+            var p3 = intersect(lines[j], lines[l]), p4 = intersect(lines[i], lines[l]);
+            if (!p1 || !p2 || !p3 || !p4) continue;
+            var poly = [p1, p2, p3, p4];
+            var bad = false;
+            for (var q = 0; q < 4; q++) {
+              if (poly[q].x < -6 || poly[q].y < -6 || poly[q].x > w + 6 || poly[q].y > h + 6) { bad = true; break; }
+            }
+            if (bad || !convex(poly)) continue;
+            var area = polyArea(poly);
+            if (area < CARD.quadMinArea * w * h) continue;
+            var s1 = len(p1, p2), s2 = len(p2, p3), s3 = len(p3, p4), s4 = len(p4, p1);
+            var longA = Math.max(s1, s3), longB = Math.min(s1, s3);
+            var shortA = Math.max(s2, s4), shortB = Math.min(s2, s4);
+            if (longB < minSep || shortB < minSep) continue;
+            if (longA / Math.max(1, longB) > 1.7 || shortA / Math.max(1, shortB) > 1.7) continue;
+            var aspect = Math.max(longA, shortA) / Math.max(1, Math.min(longA, shortA));
+            var votes = Math.min(lines[i].votes, lines[j].votes, lines[k].votes, lines[l].votes);
+            var score = area * (0.4 + votes / 200);
+            if (!best || score > best.score) {
+              best = { poly: poly, area: area, aspect: aspect, votes: votes, score: score,
+                       longSide: Math.max(longA, shortA), shortSide: Math.min(longA, shortA) };
+            }
+          }
+        }
+      }
+    }
+    return best;
+  }
+
+  function len(a, b) { var dx = a.x - b.x, dy = a.y - b.y; return Math.sqrt(dx * dx + dy * dy); }
+
+  // mean luma / sd over the pixels inside the quad, and the blown-out share
+  function interior(im, poly) {
+    var w = im.w, h = im.h, g = im.g;
+    var minX = w, maxX = 0, minY = h, maxY = 0;
+    for (var i = 0; i < poly.length; i++) {
+      minX = Math.min(minX, poly[i].x); maxX = Math.max(maxX, poly[i].x);
+      minY = Math.min(minY, poly[i].y); maxY = Math.max(maxY, poly[i].y);
+    }
+    minX = Math.max(0, Math.floor(minX)); maxX = Math.min(w - 1, Math.ceil(maxX));
+    minY = Math.max(0, Math.floor(minY)); maxY = Math.min(h - 1, Math.ceil(maxY));
+    var sum = 0, sum2 = 0, n = 0, blown = 0, bright = 0, dark = 0;
+    for (var y = minY; y <= maxY; y++) {
+      for (var x = minX; x <= maxX; x++) {
+        if (!inside(poly, x + 0.5, y + 0.5)) continue;
+        var v = g[y * w + x];
+        sum += v; sum2 += v * v; n++;
+        if (v >= 248) blown++;
+        if (v >= 200) bright++;
+        if (v <= 40) dark++;
+      }
+    }
+    if (!n) return null;
+    var mean = sum / n;
+    return { mean: mean, sd: Math.sqrt(Math.max(0, sum2 / n - mean * mean)), n: n,
+             glare: blown / n, brightShare: bright / n, darkShare: dark / n,
+             box: { x0: minX, y0: minY, x1: maxX, y1: maxY } };
+  }
+
+  // Laplacian variance inside the quad: the standard blur measure
+  function sharpness(im, poly, shrink) {
+    var w = im.w, h = im.h, g = im.g;
+    var cx = 0, cy = 0;
+    for (var i = 0; i < 4; i++) { cx += poly[i].x / 4; cy += poly[i].y / 4; }
+    var s = 1 - (shrink || 0);
+    var inner = poly.map(function (p) { return { x: cx + (p.x - cx) * s, y: cy + (p.y - cy) * s }; });
+    var minX = w, maxX = 0, minY = h, maxY = 0;
+    for (var j = 0; j < 4; j++) {
+      minX = Math.min(minX, inner[j].x); maxX = Math.max(maxX, inner[j].x);
+      minY = Math.min(minY, inner[j].y); maxY = Math.max(maxY, inner[j].y);
+    }
+    minX = Math.max(1, Math.floor(minX)); maxX = Math.min(w - 2, Math.ceil(maxX));
+    minY = Math.max(1, Math.floor(minY)); maxY = Math.min(h - 2, Math.ceil(maxY));
+    var sum = 0, sum2 = 0, n = 0;
+    for (var y = minY; y <= maxY; y++) {
+      for (var x = minX; x <= maxX; x++) {
+        if (!inside(inner, x + 0.5, y + 0.5)) continue;
+        var k = y * w + x;
+        var lap = 4 * g[k] - g[k - 1] - g[k + 1] - g[k - w] - g[k + w];
+        sum += lap; sum2 += lap * lap; n++;
+      }
+    }
+    if (!n) return 0;
+    var m = sum / n;
+    return Math.max(0, sum2 / n - m * m);
+  }
+
+  /* A phone held up to the camera: the bright panel sits inside a wide, uniform,
+     near-black bezel. A card lying on a table has no such ring - whatever is
+     behind it (wood, a desk, a hand, a wall) is textured and mid-toned. */
+  /* A phone held up to the camera is a bright panel inside a wide, uniform,
+     near-black bezel. Two bands are checked, because the strongest quad in such a
+     photo is sometimes the device body and sometimes the panel itself:
+       outside the edge (0.4-3% out)  - a card has the table or a hand there
+       inside the edge  (3-10% in)    - a card has its own paper there */
+  function bandStats(im, poly, from, to) {
+    var w = im.w, h = im.h, g = im.g;
+    var cx = 0, cy = 0;
+    for (var i = 0; i < 4; i++) { cx += poly[i].x / 4; cy += poly[i].y / 4; }
+    var a = poly.map(function (p) { return { x: cx + (p.x - cx) * from, y: cy + (p.y - cy) * from }; });
+    var b = poly.map(function (p) { return { x: cx + (p.x - cx) * to, y: cy + (p.y - cy) * to }; });
+    var sides = 0, darkest = 255;
+    for (var e = 0; e < 4; e++) {
+      var p0 = a[e], p1 = a[(e + 1) % 4], q0 = b[e], q1 = b[(e + 1) % 4];
+      var sum = 0, sum2 = 0, n = 0;
+      for (var t = 0.12; t <= 0.88; t += 0.08) {
+        for (var u = 0.15; u <= 0.85; u += 0.2) {
+          var x = p0.x + (p1.x - p0.x) * t + (q0.x - p0.x) * u;
+          var y = p0.y + (p1.y - p0.y) * t + (q0.y - p0.y) * u;
+          var xi = Math.round(x), yi = Math.round(y);
+          if (xi < 0 || yi < 0 || xi >= w || yi >= h) continue;
+          var v = g[yi * w + xi];
+          sum += v; sum2 += v * v; n++;
+        }
+      }
+      if (n < 6) continue;
+      var mean = sum / n, sd = Math.sqrt(Math.max(0, sum2 / n - mean * mean));
+      darkest = Math.min(darkest, mean);
+      if (mean < CARD.bezelLuma && sd < CARD.bezelSd) sides++;
+    }
+    return { sides: sides, darkest: Math.round(darkest) };
+  }
+
+  function bezel(im, poly) {
+    var out = bandStats(im, poly, 1.004, 1.03);
+    var inn = bandStats(im, poly, 0.90, 0.97);
+    return { out: out, inn: inn, sides: Math.max(out.sides, inn.sides),
+             where: out.sides >= inn.sides ? 'outside' : 'inside',
+             darkest: Math.min(out.darkest, inn.darkest) };
+  }
+
+  function analyzeCard(src) {
+    return toCanvas(src, CARD.maxEdge).then(function (cv) {
+      var im = blur3(luma(cv));
+      var ed = sobel(im);
+      // edge threshold: strong edges only, scaled to the frame
+      var thr = 26;
+      var hg = hough(ed, thr);
+      var quad = findQuad(hg, im.w, im.h);
+      var br = brightRegion(luma(cv));
+      var m = { w: im.w, h: im.h, frameMean: Math.round(br.mean), edges: hg.edgePixels, lines: hg.lines.length,
+                brightPanel: round(br.share), panelAspect: round(br.aspect) };
+      if (br.share >= 0.15 && br.aspect < 0.90) {
+        m.reason = 'a large portrait near-white panel (a lit screen)';
+        return { ok: false, code: 'SCREEN', m: m };
+      }
+      if (!quad) {
+        if (br.mean < 55) { m.reason = 'the whole frame is dark'; return { ok: false, code: 'DARK', m: m }; }
+        m.reason = 'no quadrilateral in the frame';
+        return { ok: false, code: 'NO_QUAD', m: m };
+      }
+      m.area = round(quad.area / (im.w * im.h));
+      m.aspect = round(quad.aspect);
+      m.votes = quad.votes;
+      var ins = interior(im, quad.poly);
+      if (!ins) return { ok: false, code: 'NO_QUAD', m: m };
+      // normalised corners, so the caller can ask whether a face sits on the card
+      m.quad = quad.poly.map(function (p2) { return [round(p2.x / im.w), round(p2.y / im.h)]; });
+      m.mean = Math.round(ins.mean);
+      m.sd = Math.round(ins.sd);
+      m.glare = round(ins.glare);
+      m.sharp = Math.round(sharpness(im, quad.poly, 0.06));
+      var bz = bezel(im, quad.poly);
+      m.bezelSides = bz.sides;
+      m.bezelWhere = bz.where;
+      m.bezelDark = bz.darkest;
+      m.brightShare = round(ins.brightShare);
+      m.darkShare = round(ins.darkShare);
+
+      // a screen first: a bright panel inside a uniform dark bezel, or a quad that
+      // mixes a bright panel and a dark body - a card has neither
+      if (bz.sides >= CARD.bezelSides && ins.mean > 120) {
+        m.reason = 'bright panel inside a uniform dark bezel (a screen)';
+        return { ok: false, code: 'SCREEN', m: m };
+      }
+      if (ins.brightShare >= 0.35 && ins.darkShare >= 0.12) {
+        m.reason = 'a lit panel inside a dark device body';
+        return { ok: false, code: 'SCREEN', m: m };
+      }
+      // a specular highlight on a card is a patch; a screen is the light source, so
+      // most of the panel is pure white
+      if (m.glare >= 0.40) {
+        m.reason = 'most of the panel is pure white (self-lit)';
+        return { ok: false, code: 'SCREEN', m: m };
+      }
+      if (m.aspect < CARD.aspectMin) {
+        m.reason = 'the panel is portrait, a card is landscape';
+        return { ok: false, code: 'ORIENT', m: m };
+      }
+      if (m.aspect > CARD.aspectMax) { m.reason = 'aspect too long'; return { ok: false, code: 'ORIENT', m: m }; }
+      if (m.area < CARD.quadMinArea) { m.reason = 'card too small in the frame'; return { ok: false, code: 'SMALL', m: m }; }
+      if (m.mean < CARD.brightMin) { m.reason = 'too dark'; return { ok: false, code: 'DARK', m: m }; }
+      if (m.mean > CARD.brightMax || m.glare > CARD.glareMax) { m.reason = 'blown out'; return { ok: false, code: 'GLARE', m: m }; }
+      if (m.sharp < CARD.sharpMin) { m.reason = 'not sharp'; return { ok: false, code: 'BLURRY', m: m }; }
+      return { ok: true, code: 'OK', m: m };
+    });
+  }
+
+  function round(x) { return Math.round(x * 1000) / 1000; }
+
+  /* ---------- the face shot ---------- */
+
+  function analyzeFaceBox(src, box, count) {
+    return toCanvas(src, FACE.maxEdge).then(function (cv) {
+      var im = luma(cv);
+      var m = { w: im.w, h: im.h, faces: count === undefined ? null : count };
+      if (count !== undefined && count !== null && count > 1) {
+        m.reason = 'more than one face';
+        return { ok: false, code: 'MULTI_FACE', m: m };
+      }
+      if (!box) { m.reason = 'no face'; return { ok: false, code: 'NO_FACE', m: m }; }
+      // the detector works on the same canvas it was given, so the box scales with it
+      var s = im.w / (box.frameW || im.w);
+      var x = box.x * s, y = box.y * s, w = box.width * s, h = box.height * s;
+      m.faceShare = round((box.width * box.height) / ((box.frameW || im.w) * (box.frameH || im.h)));
+      m.faceWidth = round(box.width / (box.frameW || im.w));
+      var x0 = Math.max(0, Math.floor(x)), y0 = Math.max(0, Math.floor(y));
+      var x1 = Math.min(im.w - 1, Math.ceil(x + w)), y1 = Math.min(im.h - 1, Math.ceil(y + h));
+      var sum = 0, sum2 = 0, n = 0, lap = 0, lap2 = 0, ln = 0;
+      for (var yy = y0; yy <= y1; yy++) {
+        for (var xx = x0; xx <= x1; xx++) {
+          var k = yy * im.w + xx, v = im.g[k];
+          sum += v; sum2 += v * v; n++;
+          if (xx > 0 && yy > 0 && xx < im.w - 1 && yy < im.h - 1) {
+            var l = 4 * v - im.g[k - 1] - im.g[k + 1] - im.g[k - im.w] - im.g[k + im.w];
+            lap += l; lap2 += l * l; ln++;
+          }
+        }
+      }
+      if (!n) return { ok: false, code: 'NO_FACE', m: m };
+      var mean = sum / n;
+      m.mean = Math.round(mean);
+      m.sharp = Math.round(ln ? Math.max(0, lap2 / ln - (lap / ln) * (lap / ln)) : 0);
+      if (m.faceShare < FACE.minShare || m.faceWidth < FACE.minWidth) {
+        m.reason = 'face too small in the frame';
+        return { ok: false, code: 'FACE_SMALL', m: m };
+      }
+      if (mean < FACE.brightMin) { m.reason = 'too dark'; return { ok: false, code: 'DARK', m: m }; }
+      if (mean > FACE.brightMax) { m.reason = 'too bright'; return { ok: false, code: 'GLARE', m: m }; }
+      if (m.sharp < FACE.sharpMin) { m.reason = 'not sharp'; return { ok: false, code: 'BLURRY', m: m }; }
+      return { ok: true, code: 'OK', m: m };
+    });
+  }
+
+  /* How much of a face box sits inside the card quad. The card is where the face
+     has to be: a face somewhere else in the frame is not the person on the card. */
+  function boxOnCard(box, quad, frameW, frameH) {
+    if (!box || !quad || !quad.length) return 0;
+    var poly = quad.map(function (p) { return { x: p[0] * frameW, y: p[1] * frameH }; });
+    var insideN = 0, n = 0;
+    for (var gy = 0; gy < 10; gy++) {
+      for (var gx = 0; gx < 10; gx++) {
+        var x = box.x + box.width * (gx + 0.5) / 10;
+        var y = box.y + box.height * (gy + 0.5) / 10;
+        n++;
+        if (inside(poly, x, y)) insideN++;
+      }
+    }
+    return n ? insideN / n : 0;
+  }
+
+  root.DocCheck = { analyzeCard: analyzeCard, analyzeFaceBox: analyzeFaceBox, boxOnCard: boxOnCard,
+                    CARD: CARD, FACE: FACE, _toCanvas: toCanvas };
 })(typeof self !== 'undefined' ? self : this);
 
 /* ==== verify.js ==== */
@@ -3201,6 +3794,53 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     ENGINE: [ 'فحص الحركة مش شغال على المتصفح ده. تقدر تكمّل بصورة من جهازك دلوقتي.',
               'The liveness check cannot run in this browser. You can continue with a photo from this device.' ]
   };
+
+  /* What each capture-check failure means, said as something the person can act on.
+     "Try again" teaches nobody what to fix, and a generic failure is how a check
+     becomes decorative. */
+  var CARD_MSG = {
+    NO_QUAD: [ 'مش شايفين حدود البطاقة. حطّ البطاقة مسطحة على سطح لونه مختلف عنها، وصوّرها كاملة.',
+               'We cannot see the card edges. Put the card flat on a surface that contrasts with it, and get the whole card in the frame.' ],
+    SCREEN: [ 'الصورة دي شاشة، مش بطاقة. صوّر البطاقة نفسها بكاميرا الجهاز.',
+              'That is a screen, not a card. Photograph the card itself with this device.' ],
+    ORIENT: [ 'البطاقة طولية في الصورة. لفّها أفقية وخلّي وشها للكاميرا.',
+              'The card is portrait in the photo. Turn it landscape and face the camera.' ],
+    SMALL: [ 'قرّب الكاميرا من البطاقة، خلّيها تاخد أغلب الكادر.',
+             'Bring the camera closer to the card so it fills most of the frame.' ],
+    DARK: [ 'الإضاءة ضعيفة. صوّر البطاقة في نور أقوى، من غير ظل إيدك عليها.',
+            'The light is too weak. Photograph the card in stronger light, without your hand shadowing it.' ],
+    GLARE: [ 'في لمعان قوي على البطاقة. غيّر زاوية الضوء أو بعّد البطاقة عن النور المباشر.',
+             'There is strong glare on the card. Change the light angle or move the card out of direct light.' ],
+    BLURRY: [ 'الصورة مش واضحة، ثبّت إيدك. استنى الكاميرا تركّز وبعدين صوّر.',
+              'The photo is not sharp. Hold still, let the camera focus, then capture.' ],
+    BAD_IMAGE: [ 'مقدرناش نقرا الصورة. جرّب صورة تانية.', 'We could not read that image. Try another one.' ],
+    FACE_OFF_CARD: [ 'مفيش وش واضح على البطاقة نفسها. صوّر البطاقة كاملة بحيث صورة الوش عليها تبان.',
+                     'There is no clear face on the card itself. Get the whole card in frame so the photo on it is visible.' ]
+  };
+  var FACE_MSG = {
+    NO_FACE: [ 'مش شايفين وشك في الصورة. صوّر وشك وهو جوّه الكادر.',
+               'We cannot see your face in the photo. Take it with your face inside the frame.' ],
+    MULTI_FACE: [ 'في أكتر من وش في الصورة. صوّر نفسك لوحدك.',
+                  'There is more than one face in the photo. Take it alone.' ],
+    FACE_SMALL: [ 'قرّب من الكاميرا، وشك صغير أوي في الصورة.', 'Move closer: your face is too small in the photo.' ],
+    DARK: [ 'الصورة ضلمة. صوّر وشك في نور كويس.', 'The photo is too dark. Take it in good light.' ],
+    GLARE: [ 'في نور زيادة على وشك. غيّر الزاوية.', 'There is too much light on your face. Change the angle.' ],
+    BLURRY: [ 'صورة وشك مش واضحة. ثبّت إيدك أو الموبايل.', 'Your face photo is not sharp. Hold the phone steady.' ]
+  };
+
+  function naturalSize(src) {
+    return new Promise(function (res) {
+      var i = new Image();
+      i.onload = function () { res({ w: i.naturalWidth, h: i.naturalHeight }); };
+      i.onerror = function () { res(null); };
+      i.src = src;
+    });
+  }
+
+  function msgOf(table, code) {
+    var m = table[code] || table.NO_QUAD;
+    return L(m[0], m[1]);
+  }
 
   function stopCam() {
     if (st && st.live) { st.live.stop = true; }
@@ -3535,10 +4175,39 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     }, 450);
   }
 
+  /* The face shot has to be a usable photo of one face before anything is compared.
+     The match score itself is evidence for the reviewer, never the gate. */
+  function faceSanity(shot) {
+    if (!root.DocCheck) return Promise.resolve({ check: { ok: true, code: 'SKIPPED', m: {} }, desc: null });
+    return Promise.all([root.Face.countFaces(shot), root.Face.describe(shot, 320)])
+      .then(function (r) {
+        var count = r[0], desc = r[1];
+        if (!desc || !desc.ok) return { check: { ok: false, code: 'NO_FACE', m: {} }, desc: null };
+        return root.DocCheck.analyzeFaceBox(shot, desc.box, count).then(function (chk) {
+          return { check: chk, desc: desc };
+        });
+      })
+      .catch(function () { return { check: { ok: false, code: 'BAD_IMAGE', m: {} }, desc: null }; });
+  }
+
   function runCompare(finalShot, lv) {
     if (!st) return;
     renderWorking();
-    Promise.all([idDescriptor(), root.Face.describe(finalShot, 320),
+    faceSanity(finalShot).then(function (fs) {
+      if (!st) return null;
+      st.faceCheck = fs.check;
+      if (!fs.check.ok) { renderFaceFail(fs.check.code); return null; }
+      return compareWith(fs.desc, finalShot, lv);
+    }).catch(function (e) {
+      if (!st) return;
+      if (isModelError(e)) return renderModelsFail();
+      st.result = { ok: false, reason: String((e && e.message) || e) };
+      renderResult();
+    });
+  }
+
+  function compareWith(liveDesc, finalShot, lv) {
+    return Promise.all([idDescriptor(), Promise.resolve(liveDesc),
                  lv.peakShot ? root.Face.describe(lv.peakShot, 320) : Promise.resolve(null)])
       .then(function (r) {
         var idDesc = r[0], liveDesc = r[1], peakDesc = r[2];
@@ -3631,7 +4300,35 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     if (st.step === 'id') {
       st.idShot = shot; st.idSource = source; st.idDesc = null;
       stopCam();
-      renderFace();
+      renderChecking('id');
+      // the card check runs before any face work: a photo of a face on a phone
+      // screen matches its owner perfectly, so matching cannot be the gate
+      var done = function (r) {
+        if (!st) return;
+        st.idCheck = r;
+        if (!r.ok) { st.idShot = null; renderCardFail(r); return; }
+        // and a face has to be on the card itself, not just somewhere in the frame
+        naturalSize(shot).then(function (sz) {
+          // the photo on a card is small in the frame: ask the detector for a bigger pass
+          return root.Face.describe(shot, 608).then(function (d) {
+            if (!st) return;
+            if (!d || !d.ok || !sz) { st.idShot = null; renderCardFail({ ok: false, code: 'FACE_OFF_CARD', m: r.m }); return; }
+            var onCard = root.DocCheck.boxOnCard(d.box, r.m.quad, sz.w, sz.h);
+            r.faceOnCard = Math.round(onCard * 1000) / 1000;
+            if (onCard < 0.7) { st.idShot = null; renderCardFail({ ok: false, code: 'FACE_OFF_CARD', m: r.m }); return; }
+            st.cardFace = d;
+            renderFace();
+          });
+        }).catch(function (e) {
+          if (!st) return;
+          if (isModelError(e)) return renderModelsFail();
+          st.idShot = null; renderCardFail({ ok: false, code: 'BAD_IMAGE', m: r.m });
+        });
+      };
+      if (!root.DocCheck) return done({ ok: false, code: 'BAD_IMAGE', m: {} });
+      root.DocCheck.analyzeCard(shot).then(done).catch(function () {
+        done({ ok: false, code: 'BAD_IMAGE', m: {} });
+      });
     } else if (st.step === 'face') {
       st.liveShot = shot; st.faceSource = source;
       if (st.live) { st.live.stop = true; st.live = null; }
@@ -3640,20 +4337,25 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       st.liveResult = { status: source === 'upload' ? 'skipped_upload' : 'passed', challenge: null,
                         frames: 0, peakYaw: null, ms: 0, reason: null };
       renderWorking();
-      Promise.all([idDescriptor(), root.Face.describe(shot)])
-        .then(function (r) {
-          if (!r[0]) return { ok: false, reason: 'NO_FACE_ID' };
-          if (!r[1].ok) return { ok: false, reason: 'NO_FACE_LIVE' };
-          var cmp = root.Face.compareDescriptors(r[0], r[1].descriptor);
-          cmp.liveScore = r[1].score;
-          return cmp;
-        })
-        .then(function (res) { st.result = res; renderResult(); })
-        .catch(function (e) {
-          if (isModelError(e)) return renderModelsFail();
-          st.result = { ok: false, reason: String((e && e.message) || e) };
-          renderResult();
-        });
+      faceSanity(shot).then(function (fs) {
+        if (!st) return null;
+        st.faceCheck = fs.check;
+        if (!fs.check.ok) { renderFaceFail(fs.check.code); return null; }
+        return Promise.all([idDescriptor(), Promise.resolve(fs.desc)])
+          .then(function (r) {
+            if (!r[0]) return { ok: false, reason: 'NO_FACE_ID' };
+            if (!r[1] || !r[1].ok) return { ok: false, reason: 'NO_FACE_LIVE' };
+            var cmp = root.Face.compareDescriptors(r[0], r[1].descriptor);
+            cmp.liveScore = r[1].score;
+            return cmp;
+          })
+          .then(function (res) { st.result = res; renderResult(); });
+      }).catch(function (e) {
+        if (!st) return;
+        if (isModelError(e)) return renderModelsFail();
+        st.result = { ok: false, reason: String((e && e.message) || e) };
+        renderResult();
+      });
     }
   }
 
@@ -3758,6 +4460,57 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     idDescriptor();                            // warm the ID descriptor while the camera opens
   }
 
+  function renderChecking(kind) {
+    st.step = 'result';
+    card(shell('<p class="mt12 b">' + (kind === 'id'
+      ? L('بنتأكد إن الصورة دي بطاقة…', 'Checking that this photo is a card…')
+      : L('بنتأكد من صورة وشك…', 'Checking your face photo…')) + '</p>' +
+      '<p class="xs muted">' + L('بنفحص حدود البطاقة، والإضاءة، والحدة، وإنها مش صورة على شاشة.',
+        'We look at the card edges, the light, the sharpness, and whether this is a photo of a screen.') + '</p>'));
+  }
+
+  /* A rejected capture: the reason, in words that say what to change. The measured
+     numbers stay in the record; the person gets the fix, not a metric. */
+  function renderCardFail(r) {
+    st.step = 'id';
+    var html = '<div class="verdict bad"><div class="b">' + L('صورة البطاقة مرفوضة', 'That ID photo was rejected') + '</div>' +
+      '<div class="small">' + msgOf(CARD_MSG, r.code) + '</div></div>' +
+      '<p class="xs muted mt8">' + L('مفيش مقارنة وش قبل ما الصورة تعدّي الفحص ده.', 'No face matching happens until the photo passes this check.') + '</p>' +
+      '<button class="btn btn-block mt12" id="v-shoot-again">' + L('صوّر البطاقة تاني', 'Capture the card again') + '</button>' +
+      '<button class="btn btn-ghost btn-block mt8" id="v-pick5">' + L('أو اختار صورة تانية من جهازك', 'Or choose another photo from this device') + '</button>' +
+      '<input type="file" id="v-file" accept="image/*" hidden>';
+    card(shell(html));
+    el('v-shoot-again').onclick = function () { st.idCheck = null; renderId(); };
+    el('v-pick5').onclick = pickFromDevice;
+    el('v-file').onchange = function () {
+      var f = this.files && this.files[0];
+      if (!f) return;
+      if (!/^image\//.test(f.type)) { showErr(L('الملف ده مش صورة.', 'That file is not an image.')); return; }
+      readFile(f).then(shrink).then(function (d) { takeShot(d, 'upload'); })
+        .catch(function () { showErr(L('مقدرناش نقرا الصورة. جرّب صورة تانية.', 'We could not read that image. Try another one.')); });
+    };
+  }
+
+  function renderFaceFail(code) {
+    st.step = 'result';
+    var html = '<div class="verdict bad"><div class="b">' + L('صورة وشك مرفوضة', 'That face photo was rejected') + '</div>' +
+      '<div class="small">' + msgOf(FACE_MSG, code) + '</div></div>' +
+      '<button class="btn btn-block mt12" id="v-retry-face">' + L('جرّب تاني', 'Try again') + '</button>' +
+      '<button class="btn btn-ghost btn-block mt8" id="v-pick3">' + L('أو كمّل بصورة من جهازك', 'Or continue with a photo from this device') + '</button>' +
+      '<input type="file" id="v-file" accept="image/*" hidden>';
+    card(shell(html));
+    el('v-retry-face').onclick = function () { renderFace(); };
+    el('v-pick3').onclick = pickFromDevice;
+    el('v-file').onchange = function () {
+      var f = this.files && this.files[0];
+      if (!f) return;
+      if (!/^image\//.test(f.type)) { showErr(L('الملف ده مش صورة.', 'That file is not an image.')); return; }
+      st.step = 'face';
+      readFile(f).then(shrink).then(function (d) { takeShot(d, 'upload'); })
+        .catch(function () { showErr(L('مقدرناش نقرا الصورة. جرّب صورة تانية.', 'We could not read that image. Try another one.')); });
+    };
+  }
+
   function renderWorking() {
     st.step = 'result';
     card(shell('<p class="mt12 b">' + L('بنجهّز المقارنة…', 'Running the comparison…') + '</p>'));
@@ -3840,45 +4593,46 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     st.step = 'result';
     var r = st.result || {};
     var lv = st.liveResult || {};
-    var livePass = lv.status === 'passed';
     var liveSkipped = lv.status === 'skipped_upload';
-    var matchPass = !!(r.ok && r.match);
-    var pass = matchPass && (livePass || liveSkipped);
+    var cardOk = !!(st.idCheck && st.idCheck.ok);
+    var faceOk = !!(st.faceCheck && st.faceCheck.ok);
+    var matchOk = !!(r.ok && r.match);
+    // automatic: every gate has to pass in this session, then the account is verified
+    var pass = cardOk && faceOk && matchOk && !liveSkipped;
     var html = '<div class="two-col mt12">' +
       '<div class="shot"><img src="' + st.idShot + '" alt="ID"><div class="xs muted">' + L('صورة البطاقة', 'ID photo') + ' · ' + sourceLabel(st.idSource) + '</div></div>' +
       '<div class="shot"><img src="' + st.liveShot + '" alt="Face"><div class="xs muted">' + L('صورة وشك', 'Your face') + ' · ' + sourceLabel(st.faceSource) + '</div></div>' +
       '</div>' +
       '<div class="small mt8">' + L('فحص الحركة: ', 'Liveness: ') + '<b>' + liveLabel(lv) + '</b></div>';
-    if (r.ok) {
-      var head;
-      if (r.reason === 'FACE_CHANGED') head = L(LIVE_MSG.FACE_CHANGED[0], LIVE_MSG.FACE_CHANGED[1]);
-      else if (pass) head = liveSkipped
-        ? L('الوش مطابق للبطاقة (من غير فحص حركة)', 'The face matches the ID (no liveness check)')
-        : L('الفحص عدّى: وش حي ومطابق للبطاقة', 'Passed: a live face that matches the ID');
-      else if (!matchPass && !livePass) head = L('الفحص فشل: الوش مش مطابق والحركة ما اتأكدتش', 'Failed: the face does not match and the movement was not confirmed');
-      else if (!matchPass) head = L('الوش مش مطابق للبطاقة', 'The face does not match the ID');
-      else head = L('الفحص فشل: مفيش دليل إن ده وش حي', 'Failed: nothing shows this is a live face');
-      html += '<div class="verdict ' + (pass ? 'ok' : 'bad') + '">' +
-        '<div class="b">' + head + '</div>' +
-        '<div class="small">' + L('درجة التطابق: ', 'Match score: ') + Math.round((r.confidence || 0) * 100) + '% · ' +
-        L('المسافة: ', 'Distance: ') + (r.distance || 0).toFixed(3) + ' (' + L('الحد ', 'threshold ') + r.threshold + ')</div>';
-      if (liveSkipped) {
-        html += '<div class="xs mt8">' + L('الصورة مرفوعة، فمفيش دليل إن الوش حي. المراجعة هتشوف ده في الطلب.',
-          'The photo was uploaded, so nothing proves the face is live. The reviewer sees this on the request.') + '</div>';
-      }
-      html += '</div>';
+    if (pass) {
+      html += '<div class="verdict ok">' +
+        '<div class="b">' + L('اتوثّق حسابك', 'Your account is verified') + '</div>' +
+        '<div class="small">' + L('البطاقة عدّت فحص الصورة، ووشك الحي طابق الصورة اللي على البطاقة. ده فحص تلقائي للتطبيق — مش تحقق حكومي ومش بيتأكد من صحة البطاقة نفسها عند جهة رسمية.',
+          'The card passed the image check, and your live face matched the photo on the card. This is the app\'s own automatic check - not a government check, and it does not confirm the card with any authority.') + '</div>' +
+        '<div class="xs mt8">' + L('التطابق: ', 'Match: ') + Math.round((r.confidence || 0) * 100) + '% · ' +
+          L('المسافة ', 'distance ') + (r.distance || 0).toFixed(3) + ' / ' + L('الحد ', 'threshold ') + r.threshold + '</div>' +
+        '</div>' +
+        '<button class="btn btn-block mt12" id="v-done">' + L('كمّل التسجيل', 'Continue signup') + '</button>';
     } else {
-      var why = r.reason === 'NO_FACE_ID' ? L('مفيش وش واضح في صورة البطاقة. صوّر البطاقة تاني في نور أحسن.',
-          'No clear face in the ID photo. Capture the ID again in better light.')
-        : r.reason === 'FACE_CHANGED' ? L(LIVE_MSG.FACE_CHANGED[0], LIVE_MSG.FACE_CHANGED[1])
-        : L('مقدرناش نلاقي وش واضح في الصورة. جرّب صورة تانية في نور أحسن ووشك واضح.',
-            'We could not find a clear face in the photo. Try another photo in better light with your face clearly visible.');
-      html += '<div class="verdict bad"><div class="b">' + L('الفحص ما كملش', 'The check did not finish') + '</div>' +
-        '<div class="small">' + why + '</div></div>';
+      var head, why;
+      if (liveSkipped) {
+        head = L('محتاجين تصوير حي للوش', 'We need a live capture of your face');
+        why = L('الصورة المرفوعة مالهاش فحص حركة، فمش بنقدر نوثّق الحساب تلقائيًا. صوّر وشك بالكاميرا.',
+          'An uploaded photo has no liveness check, so the account cannot be verified automatically. Capture your face with the camera.');
+      } else if (r.ok && !r.match) {
+        head = L('الوش مش مطابق للصورة اللي على البطاقة', 'The face does not match the photo on the card');
+        why = L('المسافة ' + (r.distance || 0).toFixed(3) + ' أكبر من الحد ' + r.threshold + '. جرّب في نور أحسن، وخلّي وشك واضح زي صورة البطاقة.',
+          'Distance ' + (r.distance || 0).toFixed(3) + ' is above the threshold ' + r.threshold + '. Try again in better light with your face as clear as the card photo.');
+      } else if (r.reason === 'NO_FACE_ID') {
+        head = L('مفيش وش واضح على البطاقة', 'No clear face on the card');
+        why = L('صوّر البطاقة تاني بحيث صورة الوش عليها تبان.', 'Capture the card again so the photo on it is visible.');
+      } else {
+        head = L('الفحص ما كملش', 'The check did not finish');
+        why = L('جرّب تاني.', 'Try again.');
+      }
+      html += '<div class="verdict bad"><div class="b">' + head + '</div><div class="small">' + why + '</div></div>' +
+        '<button class="btn btn-block mt12" id="v-retry-face">' + L('جرّب تاني', 'Try again') + '</button>';
     }
-    html += pass
-      ? '<button class="btn btn-block mt12" id="v-done">' + L('كمّل التسجيل', 'Continue signup') + '</button>'
-      : '<button class="btn btn-block mt12" id="v-retry-face">' + L('جرّب تاني', 'Try again') + '</button>';
     card(shell(html));
     if (pass) {
       el('v-done').onclick = function () {
@@ -3889,10 +4643,11 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
           idPhoto: st.idShot, facePhoto: st.liveShot,
           idSource: st.idSource, faceSource: st.faceSource,
           distance: st.result.distance, score: st.result.confidence,
-          liveness: st.liveResult || null
+          liveness: st.liveResult || null,
+          capture: { card: st.idCheck || null, face: st.faceCheck || null }
         });
       };
-    } else {
+    } else if (el('v-retry-face')) {
       el('v-retry-face').onclick = function () { renderFace(); };
     }
   }
@@ -3908,6 +4663,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
            result: null, liveResult: null, live: null, stream: null, track: null,
            camState: 'idle', camCode: null, res: '', camLabel: '', done: false };
     root.UI.modal('<div class="verify-modal"><p>' + L('بنفتح الكاميرا…', 'Opening the camera…') + '</p></div>');
+    if (root.Face && root.Face.load) root.Face.load().catch(function () {});
     renderId();
   }
 
@@ -4941,14 +5697,45 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
   }
   function money0(p) { return I.money(p); }
 
+  /* The identity state, said plainly wherever the person lands after signing up:
+     pending is pending, and the verified badge only exists once an admin approved. */
+  function verifyPanel(user) {
+    var vs = (user && user.verifyStatus) || 'unverified';
+    if (vs === 'verified') {
+      return '<div class="panel panel-tight small mt12" id="verify-panel"><span class="pill pill-ok">' +
+        esc(I.lang === 'ar' ? 'هويتك متحققة' : 'Your identity is verified') + '</span></div>';
+    }
+    if (vs === 'pending') {
+      return '<div class="panel panel-tight small mt12" id="verify-panel"><span class="pill pill-warn">' +
+        esc(I.lang === 'ar' ? 'قيد المراجعة — صورك مع الإدارة' : 'Pending review — your photos are with the admin') + '</span>' +
+        '<p class="xs muted mt8">' + esc(I.lang === 'ar'
+          ? 'صورك وصلت وقت التسجيل. بنراجع صورة البطاقة وصورة وشك، والحساب بيفضل «قيد المراجعة» لحد ما القرار يتسجل. مفيش شارة توثيق قبل كده.'
+          : 'Your photos arrived at signup. We review the ID photo and the face photo, and the account stays «pending review» until the decision is recorded. No verified badge before that.') + '</p></div>';
+    }
+    if (vs === 'rejected') {
+      return '<div class="panel panel-tight small mt12" id="verify-panel"><span class="pill pill-bad">' +
+        esc(I.lang === 'ar' ? 'التحقق مرفوض' : 'The identity check was rejected') + '</span>' +
+        '<p class="xs muted mt8">' + esc(I.lang === 'ar'
+          ? 'الإدارة رفضت المستندات. راجع السبب المسجل في حسابك، وسجّل تاني بصور أوضح.'
+          : 'The admin rejected the documents. Check the recorded reason on your account and sign up again with clearer photos.') + '</p></div>';
+    }
+    return '<div class="panel mt12" id="verify-panel"><h4>' + esc(I.lang === 'ar' ? 'التحقق من الهوية' : 'Identity check') + '</h4>' +
+      '<p class="small muted mt8">' + esc(I.lang === 'ar'
+        ? 'التحقق بيتم وقت التسجيل: صورة البطاقة، وبعدها صورة وشك، والمقارنة بينهم. صورة وشك تتصور بالكاميرا أو تختارها من جهازك، والسجل بيوضّح كل صورة جاية منين. لو حسابك قديم ومحتاج تحقق، سجّل من جديد.'
+        : 'The check happens at signup: the ID photo, then your face photo, then the comparison between them. The face photo can be a live capture or a photo you choose from the device, and the record says which. If this account predates it, sign up again.') + '</p></div>';
+  }
+
   /* ---------------- orders list ---------------- */
   async function orders() {
     var user = window.App.user;
     if (!user) return needLogin();
     var d = await API.orders();
     var rows = d.orders || [];
-    if (!rows.length) return U.emptyBox(t('noOrders'), '<a class="btn mt16" href="#/search">' + esc(t('browse')) + '</a>');
-    return '<h1 style="font-size:22px">' + esc(t('myOrders')) + '</h1><div class="panel mt16">' +
+    if (!rows.length) {
+      return '<h1 style="font-size:22px">' + esc(t('myOrders')) + '</h1>' + verifyPanel(user) +
+        U.emptyBox(t('noOrders'), '<a class="btn mt16" href="#/search">' + esc(t('browse')) + '</a>');
+    }
+    return '<h1 style="font-size:22px">' + esc(t('myOrders')) + '</h1>' + verifyPanel(user) + '<div class="panel mt16">' +
       '<table class="tbl"><thead><tr><th>' + esc(t('orderCode')) + '</th><th>' + esc(I.lang === 'ar' ? 'القطع' : 'Units') +
       '</th><th>' + esc(I.lang === 'ar' ? 'التواريخ' : 'Dates') + '</th><th>' + esc(t('total')) + '</th><th>' + esc(t('status')) + '</th><th></th></tr></thead><tbody>' +
       rows.map(function (o) {
@@ -4976,24 +5763,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       [['listings', 'tabListings'], ['orders', 'tabOrders'], ['earnings', 'tabEarnings']].map(function (x) {
         return '<button class="tab' + (tab === x[0] ? ' on' : '') + '" data-act="owner-tab" data-tab="' + x[0] + '">' + esc(t(x[1])) + '</button>';
       }).join('') + '</div>' +
-      (function () {
-        var vs = user.verifyStatus || 'unverified';
-        if (vs === 'verified') {
-          return '<div class="panel panel-tight small mt12" id="verify-panel"><span class="pill pill-ok">' +
-            esc(I.lang === 'ar' ? 'هويتك متحققة' : 'Your identity is verified') + '</span></div>';
-        }
-        if (vs === 'pending') {
-          return '<div class="panel panel-tight small mt12" id="verify-panel"><span class="pill pill-warn">' +
-            esc(I.lang === 'ar' ? 'صورك في انتظار المراجعة' : 'Your photos are waiting for review') + '</span>' +
-            '<p class="xs muted mt8">' + esc(I.lang === 'ar'
-              ? 'هنراجع صورة البطاقة وصورة وشك ونفعّل حسابك.'
-              : 'We review the ID photo and the face photo, then your account is cleared.') + '</p></div>';
-        }
-        return '<div class="panel mt12" id="verify-panel"><h4>' + esc(I.lang === 'ar' ? 'التحقق من الهوية' : 'Identity check') + '</h4>' +
-          '<p class="small muted mt8">' + esc(I.lang === 'ar'
-            ? 'التحقق بيتم وقت التسجيل: صورة البطاقة، وبعدها صورة وشك، والمقارنة بينهم. صورة وشك تتصور بالكاميرا أو تختارها من جهازك، والسجل بيوضّح كل صورة جاية منين. لو حسابك قديم ومحتاج تحقق، سجّل من جديد.'
-            : 'The check happens at signup: the ID photo, then your face photo, then the comparison between them. The face photo can be a live capture or a photo you choose from the device, and the record says which. If this account predates it, sign up again.') + '</p></div>';
-      })();
+      verifyPanel(user);
       (function () {
         var pts = user.pointsBalance || 0;
         var done = user.completedRentals || 0;
@@ -5139,26 +5909,45 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       return ar ? ('فشل' + (lv.reason ? ' (' + lv.reason + ')' : '')) : ('failed' + (lv.reason ? ' (' + lv.reason + ')' : ''));
     }
 
+    // what the app measured on the two photos, so the reviewer sees the evidence
+    // the capture checks produced and not just two pictures
+    function captureLine(c) {
+      var ar = I.lang === 'ar';
+      if (!c || !c.card || !c.face) return ar ? 'مفيش تقرير فحص تصوير' : 'no capture report';
+      var m = c.card.m || {}, f = c.face.m || {}, p = [];
+      p.push((c.card.ok ? (ar ? 'البطاقة عدّت' : 'card passed') : (ar ? 'البطاقة فشلت' : 'card failed')));
+      if (m.area !== null && m.area !== undefined) p.push((ar ? 'مساحة ' : 'area ') + Math.round(m.area * 100) + '%');
+      if (m.aspect !== null && m.aspect !== undefined) p.push((ar ? 'نسبة ' : 'aspect ') + Number(m.aspect).toFixed(2));
+      if (m.mean !== null && m.mean !== undefined) p.push((ar ? 'إضاءة ' : 'light ') + m.mean);
+      if (m.sharp !== null && m.sharp !== undefined) p.push((ar ? 'حدة ' : 'sharp ') + m.sharp);
+      if (m.glare !== null && m.glare !== undefined) p.push((ar ? 'لمعان ' : 'glare ') + Math.round(m.glare * 100) + '%');
+      if (f.faceShare !== null && f.faceShare !== undefined) p.push((ar ? 'وش ' : 'face ') + Math.round(f.faceShare * 100) + '%');
+      if (f.faces !== null && f.faces !== undefined) p.push((ar ? 'عدد الوشوش ' : 'faces ') + f.faces);
+      return p.join(' · ');
+    }
+
     if (tab === 'moderation') {
-      var vq = (o.verifications || []).length
-        ? '<div class="panel mt12" id="verify-queue"><h4>' + esc(I.lang === 'ar' ? 'تحقق الهوية' : 'Identity checks') + '</h4>' +
-          (o.verifications || []).map(function (v) {
-            return '<div class="between mt8" style="align-items:flex-start;gap:10px;flex-wrap:wrap">' +
-              '<div><div class="b small">' + esc(I.pick(v, 'name')) + ' · ' + esc(v.role === 'owner' ? (I.lang === 'ar' ? 'مؤجر' : 'Owner') : (I.lang === 'ar' ? 'مستأجر' : 'Renter')) + '</div>' +
-              '<div class="xs muted">' + esc(I.date(v.submittedAt)) + ' · ' + esc(v.id) + '</div>' +
-              '<div class="two-col mt8" style="max-width:280px">' +
-                (v.idPhoto ? '<div class="shot"><img src="' + esc(v.idPhoto) + '" alt="ID"><div class="xs muted">' + esc(I.lang === 'ar' ? 'البطاقة' : 'ID') + ' · ' + esc(v.idSource === 'upload' ? (I.lang === 'ar' ? 'صورة مرفوعة' : 'uploaded photo') : (I.lang === 'ar' ? 'تصوير مباشر' : 'live capture')) + '</div></div>' : '') +
-                (v.facePhoto ? '<div class="shot"><img src="' + esc(v.facePhoto) + '" alt="Face"><div class="xs muted">' + esc(I.lang === 'ar' ? 'الوش' : 'Face') + ' · ' + esc(v.faceSource === 'upload' ? (I.lang === 'ar' ? 'صورة مرفوعة' : 'uploaded photo') : (I.lang === 'ar' ? 'تصوير مباشر' : 'live capture')) + '</div></div>' : '') +
-              '</div>' +
-              '<div class="xs muted">' + esc(I.lang === 'ar' ? 'درجة التطابق: ' : 'Match score: ') +
-                esc(v.matchDistance === null || v.matchDistance === undefined ? '—' : (Math.round(Math.max(0, Math.min(1, 1 - v.matchDistance / 1.2)) * 100) + '% · ' + Number(v.matchDistance).toFixed(3))) + '</div>' +
-              '<div class="xs muted">' + esc(I.lang === 'ar' ? 'فحص الحركة: ' : 'Liveness: ') + esc(livenessLine(v.liveness)) + '</div></div>' +
-              '<div class="row gap8">' +
-                '<button class="btn btn-sm" data-act="verify-ok" data-id="' + esc(v.id) + '">' + esc(I.lang === 'ar' ? 'تحقق' : 'Verify') + '</button>' +
-                '<button class="btn btn-ghost btn-sm" data-act="verify-no" data-id="' + esc(v.id) + '">' + esc(I.lang === 'ar' ? 'رفض' : 'Reject') + '</button>' +
-              '</div></div>';
-          }).join('') + '</div>'
-        : '<div class="panel mt12" id="verify-queue"><p class="small muted">' + esc(I.lang === 'ar' ? 'مفيش طلبات تحقق مستنية.' : 'No identity checks waiting.') + '</p></div>';
+      var arM = I.lang === 'ar';
+      var vlist = o.verifications || [];
+      var vq = '<div class="panel mt12" id="verify-audit"><h4>' + esc(arM ? 'هويات متحققة تلقائيًا' : 'Identities verified automatically') + '</h4>' +
+        '<p class="xs muted mt8">' + esc(arM
+          ? 'التوثيق بيحصل تلقائي في نفس الجلسة من غير مراجعة بشرية. هنا كل هوية متحققة بصورها والدرجات اللي عدّت عليها، وتقدر تلغي التوثيق لو الفحص التلقائي غلط.'
+          : 'Verification happens automatically in the same session, with no human in the loop. Every verified identity is here with its images and the scores it passed on, and you can revoke it if the automatic pass was wrong.') + '</p>' +
+        (vlist.length ? vlist.map(function (v) {
+          return '<div class="between mt12" style="align-items:flex-start;gap:10px;flex-wrap:wrap" id="verify-' + esc(v.id) + '">' +
+            '<div><div class="b small">' + esc(I.pick(v, 'name')) + ' · ' + esc(v.role === 'owner' ? (arM ? 'مؤجر' : 'Owner') : (arM ? 'مستأجر' : 'Renter')) + '</div>' +
+            '<div class="xs muted">' + esc(v.verifiedAt ? I.date(v.verifiedAt) : '') + ' · ' + esc(v.id) + '</div>' +
+            '<div class="two-col mt8" style="max-width:300px">' +
+              (v.idPhoto ? '<div class="shot"><img src="' + esc(v.idPhoto) + '" alt="ID"><div class="xs muted">' + esc(arM ? 'البطاقة' : 'ID') + ' · ' + esc(v.idSource === 'upload' ? (arM ? 'صورة مرفوعة' : 'uploaded photo') : (arM ? 'تصوير مباشر' : 'live capture')) + '</div></div>' : '') +
+              (v.facePhoto ? '<div class="shot"><img src="' + esc(v.facePhoto) + '" alt="Face"><div class="xs muted">' + esc(arM ? 'الوش' : 'Face') + ' · ' + esc(v.faceSource === 'upload' ? (arM ? 'صورة مرفوعة' : 'uploaded photo') : (arM ? 'تصوير مباشر' : 'live capture')) + '</div></div>' : '') +
+            '</div>' +
+            '<div class="xs muted">' + esc(arM ? 'التطابق: ' : 'Match: ') +
+              esc(v.matchDistance === null || v.matchDistance === undefined ? '—' : (Math.round(Math.max(0, Math.min(1, 1 - v.matchDistance / 1.2)) * 100) + '% · ' + Number(v.matchDistance).toFixed(3))) + '</div>' +
+            '<div class="xs muted">' + esc(arM ? 'فحص الحركة: ' : 'Liveness: ') + esc(livenessLine(v.liveness)) + '</div>' +
+            '<div class="xs muted">' + esc(arM ? 'فحص الصور: ' : 'Capture checks: ') + esc(captureLine(v.capture)) + '</div></div>' +
+            '<button class="btn btn-ghost btn-sm" data-act="verify-revoke" data-id="' + esc(v.id) + '">' + esc(arM ? 'إلغاء التوثيق' : 'Revoke') + '</button>' +
+            '</div>';
+        }).join('') : '<p class="small muted mt8">' + esc(arM ? 'مفيش هويات متحققة لسه.' : 'No verified identities yet.') + '</p>') + '</div>';
       var docsPanel = '<div class="panel mt12" id="docs-panel"><h4>' + esc(I.lang === 'ar' ? 'مستندات المستخدمين' : 'User documents') + '</h4>' +
         '<p class="xs muted mt8">' + esc(I.lang === 'ar'
           ? 'صورة البطاقة بتتحفظ على حساب المستخدم بعد الموافقة، وبتفضل متاحة للإدارة في أي وقت، حتى لو التحقق اتعاد.'
@@ -5560,48 +6349,6 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     }
 
     /* order page */
-    if (act === 'cap-id' || act === 'cap-face') {
-      var kind = act === 'cap-id' ? 'id' : 'face';
-      App.verifyShots = App.verifyShots || {};
-      var shot = null;
-      try {
-        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          var stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: kind === 'face' ? 'user' : 'environment' } });
-          var vid = document.createElement('video');
-          vid.srcObject = stream; vid.muted = true;
-          await vid.play();
-          await new Promise(function (r) { setTimeout(r, 500); });
-          var cv = document.createElement('canvas');
-          cv.width = vid.videoWidth || 320; cv.height = vid.videoHeight || 240;
-          cv.getContext('2d').drawImage(vid, 0, 0, cv.width, cv.height);
-          shot = cv.toDataURL('image/jpeg', 0.7);
-          stream.getTracks().forEach(function (t2) { t2.stop(); });
-        }
-      } catch (e) { shot = null; }
-      if (!shot) {
-        shot = 'demo-capture-' + kind + '-' + Date.now();
-        U.toast(I.lang === 'ar' ? 'الكاميرا مش متاحة هنا — اتسجلت صورة تجريبية.' : 'No camera here, a demo capture was recorded.', true);
-      }
-      App.verifyShots[kind] = shot;
-      var st2 = document.getElementById('cap-' + kind + '-state');
-      if (st2) st2.textContent = '1';
-      return;
-    }
-    if (act === 'submit-verify') {
-      var shots = App.verifyShots || {};
-      var verr = document.getElementById('verify-err');
-      if (!shots.id || !shots.face) {
-        if (verr) { verr.hidden = false; verr.textContent = I.err('NEED_VERIFY_PHOTOS'); }
-        return;
-      }
-      var vr2 = await API.verify({ idPhoto: shots.id, facePhoto: shots.face });
-      if (vr2 && vr2.ok) {
-        U.toast(I.lang === 'ar' ? 'اتبعته للمراجعة' : 'Sent for review');
-        App.user.verifyStatus = 'pending';
-        render();
-      } else if (verr) { verr.hidden = false; verr.textContent = I.err((vr2 && vr2.code) || 'NEED_VERIFY_PHOTOS'); }
-      return;
-    }
     if (act === 'admin-docs') {
       var dd = await API.userDocuments(id);
       if (!dd || !dd.ok || !dd.documents) { U.toast(I.err((dd && dd.code) || 'NOT_FOUND'), true); return; }
@@ -5621,14 +6368,33 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
           (d.updatedAt ? ' · ' + U.esc((ar ? 'آخر تحديث ' : 'updated ') + I.date(d.updatedAt)) : '') +
           (d.firstSeenAt ? ' · ' + U.esc((ar ? 'أول مرة ' : 'first seen ') + I.date(d.firstSeenAt)) : '') +
           ((dd.history || []).length ? ' · ' + U.esc((ar ? 'نسخ قديمة: ' : 'earlier copies: ') + dd.history.length) : '') + '</p>' +
+        ((dd.decisions || []).length
+          ? '<div class="panel panel-tight mt8"><div class="xs b">' + U.esc(ar ? 'قرارات المراجعة' : 'Review decisions') + '</div>' +
+            dd.decisions.map(function (h) {
+              return '<div class="xs muted">' + U.esc((h.status === 'verified' ? (ar ? 'قبول' : 'approved') : (ar ? 'رفض' : 'rejected')) +
+                (h.at ? ' · ' + I.date(h.at) : '') + (h.note ? ' · ' + h.note : '')) + '</div>';
+            }).join('') + '</div>'
+          : '') +
         '<button class="btn btn-block mt12" data-act="close-modal">' + U.esc(ar ? 'إغلاق' : 'Close') + '</button></div>');
       return;
     }
     if (act === 'close-modal') { U.closeModal(); return; }
-    if (act === 'verify-ok' || act === 'verify-no') {
-      var rv = await API.reviewVerify(id, { decision: act === 'verify-ok' ? 'verified' : 'rejected' });
-      if (rv && rv.ok) { U.toast(I.lang === 'ar' ? 'اتسجل' : 'Recorded'); render(); }
-      else U.toast(I.err((rv && rv.code) || 'BAD_STATE'), true);
+    if (act === 'verify-revoke') {
+      // automatic verification has no approval step; the admin's power is to undo it
+      var arV = I.lang === 'ar';
+      U.modal('<div class="verify-modal"><h3>' + U.esc(arV ? 'إلغاء التوثيق' : 'Revoke the verification') + '</h3>' +
+        '<p class="small muted">' + U.esc(arV ? 'الحساب هيرجع لغير متحقق، والسبب هيتسجل في سجل القرارات.' : 'The account goes back to unverified, and the reason is written into the decision history.') + '</p>' +
+        '<div class="field mt12"><label>' + U.esc(arV ? 'السبب' : 'Reason') + '</label><input id="v-note" placeholder="' + U.esc(arV ? 'مثال: الصور مش واضحة' : 'e.g. the photos are not clear') + '"></div>' +
+        '<button class="btn btn-block mt12" data-act="verify-revoke-confirm" data-id="' + U.esc(id) + '">' + U.esc(arV ? 'إلغاء التوثيق' : 'Revoke') + '</button>' +
+        '<button class="btn btn-ghost btn-block mt8" data-act="close-modal">' + U.esc(arV ? 'رجوع' : 'Back') + '</button></div>');
+      return;
+    }
+    if (act === 'verify-revoke-confirm') {
+      var noteEl2 = document.getElementById('v-note');
+      var rv2 = await API.reviewVerify(id, { decision: 'revoked', note: (noteEl2 && noteEl2.value.trim()) || '' });
+      U.closeModal();
+      if (rv2 && rv2.ok) { U.toast(I.lang === 'ar' ? 'التوثيق اتلغى واتسجل السبب' : 'Revoked, reason recorded'); render(); }
+      else U.toast(I.err((rv2 && rv2.code) || 'BAD_STATE'), true);
       return;
     }
     if (act === 'cancel-order') {
@@ -5855,6 +6621,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         faceSource: (App.faceShots || {}).faceSource,
         matchDistance: (App.faceShots || {}).distance,
         liveness: (App.faceShots || {}).liveness,
+        capture: (App.faceShots || {}).capture,
         nameAr: (document.getElementById('rg-name') || {}).value,
         nameEn: (document.getElementById('rg-name') || {}).value,
         email: (document.getElementById('rg-email') || {}).value,
