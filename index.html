@@ -2783,6 +2783,8 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         faceapi.nets.faceRecognitionNet.loadFromUri(BASE)
       ]).then(function () { resolve(true); }).catch(reject);
     });
+    // a failed load must not be remembered: the retry button has to be able to try again
+    ready = ready.catch(function (e) { ready = null; throw e; });
     return ready;
   }
 
@@ -3138,7 +3140,12 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       stepLive(g);
       paintLive();
       againLive();
-    }).catch(function () { againLive(); });
+    }).catch(function (e) {
+      if (!st || !st.live || st.live.stop) return;
+      lv.err = (lv.err || 0) + 1;
+      if (lv.err >= 6 && isModelError(e)) return finishLive('MODELS_FAILED');
+      againLive();
+    });
   }
 
   function againLive() {
@@ -3195,6 +3202,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     lv.stop = true;
     var summary = liveSummary(lv, reason);
     st.liveResult = summary;
+    if (reason === 'MODELS_FAILED') { stopCam(); renderModelsFail(); return; }
     if (reason) { stopCam(); renderLiveFail(reason, summary); return; }
     paintLive();
     // a short beat so the confirmation is seen, and so the frame that gets stored
@@ -3234,6 +3242,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       })
       .then(function (res) { st.result = res; renderResult(); })
       .catch(function (e) {
+        if (isModelError(e)) return renderModelsFail();
         st.result = { ok: false, reason: String((e && e.message) || e) };
         renderResult();
       });
@@ -3324,6 +3333,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         })
         .then(function (res) { st.result = res; renderResult(); })
         .catch(function (e) {
+          if (isModelError(e)) return renderModelsFail();
           st.result = { ok: false, reason: String((e && e.message) || e) };
           renderResult();
         });
@@ -3417,6 +3427,9 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
 
   function renderFace() {
     st.step = 'face';
+    // kick the model load off now: if it cannot load, the person hears about it while
+    // they are still getting into position, not after the challenge has run
+    root.Face.load().catch(function () { if (st && st.step === 'face') renderModelsFail(); });
     st.live = null;
     st.liveResult = null;
     st.liveShot = null;
@@ -3449,6 +3462,35 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       return L('متخطى — الصورة مرفوعة، مفيش دليل إن الوش حي', 'skipped — uploaded photo, nothing proves the face is live');
     }
     return L('فشل', 'failed');
+  }
+
+  // the face models could not be loaded (a cached 404, a blocked file, no network on
+  // first load). Silence here reads as "the step is stuck", so it says what happened.
+  function isModelError(e) {
+    var m = String((e && e.message) || e || '');
+    return /FACE_LIB_MISSING|Failed to fetch|NetworkError|loadFromUri|no backend|404|import|fetch/i.test(m);
+  }
+
+  function renderModelsFail() {
+    st.step = 'result';
+    st.result = { ok: false, reason: 'MODELS_FAILED' };
+    var html = '<div class="verdict bad"><div class="b">' +
+      L('ملفات فحص الوش مش موجودة', 'The face-check files are missing') + '</div>' +
+      '<div class="small">' + L('مقدرناش نحمّل ملفات فحص الوش (الموديل) على الجهاز ده. جرّب تاني، ولو المشكلة فضلت اقفل الصفحة وافتحها من جديد أو استعمل صورة من جهازك.',
+        'We could not load the face-check files (the model) on this device. Try again; if it keeps failing, reload the page or continue with a photo from this device.') + '</div></div>' +
+      '<button class="btn btn-block mt12" id="v-retry-models">' + L('جرّب تحميل الملفات تاني', 'Try loading the files again') + '</button>' +
+      '<button class="btn btn-ghost btn-block mt8" id="v-pick4">' + L('أو كمّل بصورة من جهازك', 'Or continue with a photo from this device') + '</button>' +
+      '<input type="file" id="v-file" accept="image/*" hidden>';
+    card(shell(html));
+    el('v-retry-models').onclick = function () { renderFace(); };
+    el('v-pick4').onclick = pickFromDevice;
+    el('v-file').onchange = function () {
+      var f = this.files && this.files[0];
+      if (!f) return;
+      st.step = 'face';
+      readFile(f).then(shrink).then(function (d) { takeShot(d, 'upload'); })
+        .catch(function () { showErr(L('مقدرناش نقرا الصورة. جرّب صورة تانية.', 'We could not read that image. Try another one.')); });
+    };
   }
 
   function renderLiveFail(reason, summary) {
