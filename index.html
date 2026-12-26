@@ -1183,8 +1183,8 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       timeline: [
         { at: ts(-22, '11:20'), state: 'confirmed', noteAr: 'تم الدفع وتأكيد الحجز', noteEn: 'Payment approved', actorId: 'ren-1' },
         { at: ts(-20, '09:10'), state: 'collected_from_owner', noteAr: 'المنصة استلمت القطعة من المالك', noteEn: 'Platform collected from owner', actorId: 'adm-1' },
-        { at: ts(-20, '13:30'), state: 'delivered', noteAr: 'تم التسليم للمستأجر', noteEn: 'Delivered to renter', actorId: 'adm-1' },
-        { at: ts(-18, '12:10'), state: 'picked_up', noteAr: 'تم الاستلام من المستأجر', noteEn: 'Picked up from renter', actorId: 'adm-1' },
+        { at: ts(-20, '13:30'), state: 'handed_over', noteAr: 'التسليم اتأكد بمسح QR وصور', noteEn: 'Handover confirmed by QR scan and photos', actorId: 'adm-1' },
+        { at: ts(-18, '12:10'), state: 'return_scan', noteAr: 'سكان الإرجاع اتسجّل من الطرفين', noteEn: 'Return scan recorded by both sides', actorId: 'adm-1' },
         { at: ts(-18, '17:40'), state: 'inspection', noteAr: 'فحص الإرجاع سليم، التأمين اتحرر', noteEn: 'Clean return, deposit released', actorId: 'adm-1' },
         { at: ts(-18, '18:20'), state: 'completed', noteAr: 'الطلب اتقفل', noteEn: 'Order completed', actorId: 'adm-1' }
       ],
@@ -1199,30 +1199,30 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     });
     o1.quote.rent = 110000; o1.quote.due = 110000 + 10000 + 250000;
 
-    // 2) completed, COD, documented damage with partial retention
+    // 2) completed, paid by Visa, documented damage with partial retention
     var o2 = seedOrder({
       renterId: 'ren-2', listingIds: ['L-au01-1'], start: api.addDays(today, -12), end: api.addDays(today, -10),
       method: 'visa', address: addr1, createdAt: ts(-14, '16:05'), status: 'completed',
       payment: { method: 'visa', status: 'collected', last4: null, ref: 'SIM-VISA-4242-2210', due: 0, collected: 0 },
       deposit: { amount: 150000, status: 'partly_retained', retained: 12000, releasedAt: ts(-10, '19:15') },
-      cod: { due: 150000 + 80000 + 10000, collected: 240000, collectedAt: ts(-12, '18:00') },
+      cod: { due: 0, collected: 0, collectedAt: null },
       custody: [
         { stage: 'collected_from_owner', at: ts(-12, '09:30'), by: 'adm-1', noteAr: 'استلام من المالك', noteEn: 'Collected from owner' },
-        { stage: 'delivered', at: ts(-12, '18:00'), by: 'adm-1', noteAr: 'تسليم وتحصيل كاش', noteEn: 'Delivered, cash collected' },
+        { stage: 'delivered', at: ts(-12, '18:00'), by: 'adm-1', noteAr: 'تسليم للمستأجر بمسح QR', noteEn: 'Handed to the renter by QR scan' },
         { stage: 'picked_up', at: ts(-10, '15:20'), by: 'adm-1', noteAr: 'استلام من المستأجر', noteEn: 'Picked up from renter' },
         { stage: 'returned_to_owner', at: ts(-10, '20:00'), by: 'adm-1', noteAr: 'رجعت للمالك', noteEn: 'Returned to owner' }
       ],
       timeline: [
-        { at: ts(-14, '16:05'), state: 'confirmed', noteAr: 'الحجز مؤكد، الكاش مستحق عند التسليم', noteEn: 'Confirmed, cash due at delivery', actorId: 'ren-2' },
+        { at: ts(-14, '16:05'), state: 'confirmed', noteAr: 'الحجز مؤكد، والدفع تم بالفيزا', noteEn: 'Confirmed, paid by Visa', actorId: 'ren-2' },
         { at: ts(-12, '09:30'), state: 'collected_from_owner', noteAr: 'المنصة استلمت القطعة', noteEn: 'Collected from owner', actorId: 'adm-1' },
-        { at: ts(-12, '18:00'), state: 'delivered', noteAr: 'تم التسليم وتحصيل الكاش', noteEn: 'Delivered, cash collected', actorId: 'adm-1' },
-        { at: ts(-10, '15:20'), state: 'picked_up', noteAr: 'تم الاستلام من المستأجر', noteEn: 'Picked up from renter', actorId: 'adm-1' },
+        { at: ts(-12, '18:00'), state: 'handed_over', noteAr: 'التسليم اتأكد بمسح QR وصور', noteEn: 'Handover confirmed by QR scan and photos', actorId: 'adm-1' },
+        { at: ts(-10, '15:20'), state: 'return_scan', noteAr: 'سكان الإرجاع اتسجّل من الطرفين', noteEn: 'Return scan recorded by both sides', actorId: 'adm-1' },
         { at: ts(-10, '19:15'), state: 'inspection', noteAr: 'تلف بسيط موثق، خصم ١٢٠ ج.م من التأمين', noteEn: 'Documented minor damage, EGP 120 retained', actorId: 'adm-1' },
         { at: ts(-10, '20:00'), state: 'completed', noteAr: 'الطلب اتقفل', noteEn: 'Order completed', actorId: 'adm-1' }
       ],
       moneyEvents: [
-        { type: 'rent_collected', amount: 80000, at: ts(-12, '18:00'), note: 'cash on delivery (demo)' },
-        { type: 'delivery_collected', amount: 10000, at: ts(-12, '18:00'), note: 'cash on delivery (demo)' },
+        { type: 'rent_collected', amount: 80000, at: ts(-12, '18:00'), note: 'visa (demo)' },
+        { type: 'delivery_collected', amount: 10000, at: ts(-12, '18:00'), note: 'visa (demo)' },
         { type: 'deposit_held', amount: 150000, at: ts(-12, '18:00'), note: 'held at delivery' },
         { type: 'deposit_retained', amount: 12000, at: ts(-10, '19:15'), note: 'documented damage' },
         { type: 'deposit_released', amount: 138000, at: ts(-10, '19:15'), note: 'balance released' }
@@ -1232,25 +1232,25 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     });
     o2.quote.rent = 80000; o2.quote.commission = 12000; o2.quote.ownerNet = 68000; o2.quote.due = 80000 + 10000 + 150000;
 
-    // 3) COD, delivered, cash collected, still out with the renter
+    // 3) paid by Visa, handed over by QR scan, still out with the renter
     var o3 = seedOrder({
       renterId: 'ren-1', listingIds: ['L-ca01-1'], start: api.addDays(today, -1), end: api.addDays(today, 1),
       method: 'visa', address: addr1, createdAt: ts(-3, '12:00'), status: 'handed_over',
       payment: { method: 'visa', status: 'collected', last4: null, ref: 'SIM-VISA-4242-3301', due: 0, collected: 0 },
       deposit: { amount: 120000, status: 'held', retained: 0, releasedAt: null },
-      cod: { due: 74000, collected: 74000, collectedAt: ts(-1, '11:00') },
+      cod: { due: 0, collected: 0, collectedAt: null },
       custody: [
         { stage: 'collected_from_owner', at: ts(-1, '08:30'), by: 'adm-1', noteAr: 'استلام من المالك', noteEn: 'Collected from owner' },
-        { stage: 'delivered', at: ts(-1, '11:00'), by: 'adm-1', noteAr: 'تسليم وتحصيل كاش', noteEn: 'Delivered, cash collected' }
+        { stage: 'delivered', at: ts(-1, '11:00'), by: 'adm-1', noteAr: 'تسليم للمستأجر بمسح QR', noteEn: 'Handed to the renter by QR scan' }
       ],
       timeline: [
-        { at: ts(-3, '12:00'), state: 'confirmed', noteAr: 'الحجز مؤكد (كاش عند الاستلام)', noteEn: 'Confirmed (cash on delivery)', actorId: 'ren-1' },
+        { at: ts(-3, '12:00'), state: 'confirmed', noteAr: 'الحجز مؤكد بعد الدفع بالفيزا', noteEn: 'Confirmed, paid by Visa', actorId: 'ren-1' },
         { at: ts(-1, '08:30'), state: 'collected_from_owner', noteAr: 'المنصة استلمت القطعة', noteEn: 'Collected from owner', actorId: 'adm-1' },
-        { at: ts(-1, '11:00'), state: 'delivered', noteAr: 'تم التسليم وتحصيل الكاش', noteEn: 'Delivered, cash collected', actorId: 'adm-1' }
+        { at: ts(-1, '11:00'), state: 'handed_over', noteAr: 'التسليم اتأكد بمسح QR وصور', noteEn: 'Handover confirmed by QR scan and photos', actorId: 'adm-1' }
       ],
       moneyEvents: [
-        { type: 'rent_collected', amount: 64000, at: ts(-1, '11:00'), note: 'cash on delivery (demo)' },
-        { type: 'delivery_collected', amount: 10000, at: ts(-1, '11:00'), note: 'cash on delivery (demo)' },
+        { type: 'rent_collected', amount: 64000, at: ts(-1, '11:00'), note: 'visa (demo)' },
+        { type: 'delivery_collected', amount: 10000, at: ts(-1, '11:00'), note: 'visa (demo)' },
         { type: 'deposit_held', amount: 120000, at: ts(-1, '11:00'), note: 'held at delivery' }
       ],
       handoff: { checklist: [{ ar: 'الخيمة', en: 'Tent', ok: true }, { ar: 'الأوتاد', en: 'Pegs', ok: true }, { ar: 'المصباح', en: 'Lantern', ok: true }], photos: ['SIM-PHOTO-DELIVERY-3'], noteAr: 'كل الملحقات موجودة', noteEn: 'All accessories present', at: ts(-1, '11:00'), by: 'adm-1' }
@@ -1286,8 +1286,8 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       timeline: [
         { at: ts(-6, '09:00'), state: 'confirmed', noteAr: 'تم الدفع', noteEn: 'Payment approved', actorId: 'ren-1' },
         { at: ts(-4, '08:15'), state: 'collected_from_owner', noteAr: 'المنصة استلمت القطعة', noteEn: 'Collected from owner', actorId: 'adm-1' },
-        { at: ts(-4, '12:40'), state: 'delivered', noteAr: 'تم التسليم', noteEn: 'Delivered', actorId: 'adm-1' },
-        { at: ts(-2, '10:05'), state: 'picked_up', noteAr: 'تم الاستلام من المستأجر', noteEn: 'Picked up from renter', actorId: 'adm-1' },
+        { at: ts(-4, '12:40'), state: 'handed_over', noteAr: 'التسليم اتأكد بمسح QR وصور', noteEn: 'Handover confirmed by QR scan and photos', actorId: 'adm-1' },
+        { at: ts(-2, '10:05'), state: 'return_scan', noteAr: 'سكان الإرجاع اتسجّل من الطرفين', noteEn: 'Return scan recorded by both sides', actorId: 'adm-1' },
         { at: ts(-2, '10:05'), state: 'inspection', noteAr: 'في انتظار قرار الفحص', noteEn: 'Awaiting inspection decision', actorId: 'adm-1' }
       ],
       moneyEvents: [
@@ -1330,6 +1330,23 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     db.orders.forEach(function (o) {
       if (!o.qr || !o.qr.handover || !o.qr.handover.renter) o.qr = api.issueTokens(o);
       if (!o.scans) o.scans = { handover: [], return: [] };
+      // a seeded order whose timeline says the handover was confirmed by scan must carry those
+      // scans, otherwise the same page shows "handover scan: nothing yet" underneath it.
+      var tl = o.timeline || [];
+      var hand = tl.filter(function (e) { return e.state === 'handed_over'; })[0];
+      if (hand && !o.scans.handover.length) {
+        o.scans.handover = [
+          { side: 'renter', at: hand.at, photos: ['SIM-PHOTO-HO-1'], note: 'كود الطرف التاني واتصورت القطعة' },
+          { side: 'owner', at: hand.at, photos: ['SIM-PHOTO-HO-2'], note: 'نفس الكود، التسليم تم' }
+        ];
+      }
+      var ret = tl.filter(function (e) { return e.state === 'return_scan'; })[0];
+      if (ret && !o.scans.return.length) {
+        o.scans.return = [
+          { side: 'renter', at: ret.at, photos: ['SIM-PHOTO-RT-1'], note: 'القطعة رجعت بحالتها' },
+          { side: 'owner', at: ret.at, photos: ['SIM-PHOTO-RT-2'], note: 'استلمت القطعة' }
+        ];
+      }
     });
     return db;
   }
@@ -2190,11 +2207,11 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       cardBadNumber: 'رقم الكارت ناقص.', cardBadExp: 'تاريخ الانتهاء مش صح (MM/YY).', cardBadCvc: 'CVC لازم ٣ أرقام.',
       cardBadName: 'اكتب اسم صاحب الكارت.',
       paying: 'بيتم تنفيذ الدفع…', payRetry: 'جرّب تاني', payDeclined: 'البنك رفض العملية. بياناتك زي ما هي، جرّب كارت تاني.',
-      payInsufficient: 'رصيد الكارت مش كافي. جرّب كارت تاني أو ادفع كاش عند الاستلام.',
-      orderDone: 'تم الدفع وإنشاء الطلب', orderDoneCod: 'تم إنشاء الطلب، والكاش عند الاستلام', orderNumber: 'رقم الطلب',
+      payInsufficient: 'الكارت اترفض. جرّب كارت تاني.',
+      orderDone: 'تم الدفع وإنشاء الطلب', orderNumber: 'رقم الطلب',
       trackOrder: 'تتبع الطلب',
       payVisa: 'فيزا', payCod: 'كاش عند الاستلام',
-      useDeclineCard: 'استخدم كارت بيترفض', codNote: 'الكاش بيتحصل عند التسليم وبيتسجل على الطلب.',
+      useDeclineCard: 'استخدم كارت بيترفض',
       reviewNote: 'راجع التفاصيل. لو التواريخ اتغيرت، السيستم بيرفض وبيطلب مراجعة جديدة — مفيش استبدال تلقائي.',
       orderConfirmed: 'تم تأكيد الحجز', viewOrder: 'تتبع الطلب',
       tracking: 'تتبع الطلب', orderCode: 'رقم الحجز', status: 'الحالة', timeline: 'سجل الطلب',
@@ -2218,7 +2235,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       approve: 'انشر', returnToOwner: 'ارجع للمالك', reason: 'السبب', publish: 'نشر', pause: 'إيقاف', resume: 'تشغيل',
       actCollect: 'استلام من المالك', actDeliver: 'تسليم للمستأجر', actPickup: 'استلام من المستأجر',
       actInspect: 'إرسال للفحص', actReturn: 'إرجاع للمالك', actComplete: 'إقفال الطلب',
-      cashCollected: 'تم تحصيل الكاش', uploadPhoto: 'إضافة صورة', save: 'حفظ',
+      uploadPhoto: 'إضافة صورة', save: 'حفظ',
       cleanReturn: 'إرجاع سليم', damaged: 'تلف موثق', amount: 'المبلغ المخصوم (ج.م)',
       settle: 'تسوية التأمين', paySelected: 'تحويل المحدد', selectAll: 'تحديد الكل',
       noEligible: 'مفيش مستحقات جاهزة للتحويل.', resetDemo: 'إعادة ضبط الديمو', resetWarn: 'ده هيرجع كل البيانات لحالتها الأصلية.',
@@ -2277,10 +2294,10 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       cardBadName: 'Enter the cardholder name.',
       paying: 'Processing payment…', payRetry: 'Try again', payDeclined: 'The bank declined the payment. Your details are kept, try another card.',
       payInsufficient: 'Not enough funds on that card. Try another card.',
-      orderDone: 'Payment approved, order created', orderDoneCod: 'Order created, cash on delivery', orderNumber: 'Order number',
+      orderDone: 'Payment approved, order created', orderNumber: 'Order number',
       trackOrder: 'Track the order',
       payVisa: 'Visa', payCod: 'Cash on delivery',
-      useDeclineCard: 'Use a declining card', codNote: 'Cash is collected at delivery and recorded on the order.',
+      useDeclineCard: 'Use a declining card',
       reviewNote: 'Review the details. If dates changed, the server rejects the booking and asks for a fresh review — never a silent substitution.',
       orderConfirmed: 'Booking confirmed', viewOrder: 'Track order',
       tracking: 'Order tracking', orderCode: 'Booking ref', status: 'Status', timeline: 'Order timeline',
@@ -2304,7 +2321,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       approve: 'Publish', returnToOwner: 'Return for changes', reason: 'Reason', publish: 'Publish', pause: 'Pause', resume: 'Resume',
       actCollect: 'Collect from owner', actDeliver: 'Deliver to renter', actPickup: 'Pick up from renter',
       actInspect: 'Send to inspection', actReturn: 'Return to owner', actComplete: 'Complete order',
-      cashCollected: 'Cash collected', uploadPhoto: 'Add photo', save: 'Save',
+      uploadPhoto: 'Add photo', save: 'Save',
       cleanReturn: 'Clean return', damaged: 'Documented damage', amount: 'Retained amount (EGP)',
       settle: 'Settle deposit', paySelected: 'Pay selected', selectAll: 'Select all',
       noEligible: 'No eligible earnings yet.', resetDemo: 'Reset demo data', resetWarn: 'This restores the original fixtures.',
