@@ -1,6 +1,6 @@
 {
-  "name": "أجرها — Rentit",
-  "short_name": "أجرها",
+  "name": "rentit",
+  "short_name": "rentit",
   "description": "منصة تأجير وسيطة — نسخة تجريبية لمشروع تخرج",
   "lang": "ar",
   "dir": "rtl",
@@ -8,8 +8,8 @@
   "scope": "./",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#FEE75D",
-  "theme_color": "#FEE75D",
+  "background_color": "#FDD020",
+  "theme_color": "#FDD020",
   "icons": [
     {
       "src": "icon-192.png",
