@@ -1240,6 +1240,36 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     gym: [['الجهاز', 'The equipment'], ['مفتاح تجميع', 'Assembly key'], ['دليل التجميع', 'Assembly guide'], ['حزام الأمان', 'Safety strap']],
     medical: [['الجهاز', 'The device'], ['الملحقات', 'Accessories'], ['شنطة التخزين', 'Storage bag'], ['دليل الاستخدام', 'User guide']],
   };
+  /* pwa-27: box contents per item, keyed by item id. The category lists above describe the
+     thing the category was built around (a stroller, a suitcase), so a cot or a rucksack needs
+     its own line; anything without an entry falls back to its category list. */
+  var INCLUDES_BY_ITEM = {
+    ba01: [['العربية', 'Stroller'], ['غطاء مطر', 'Rain cover'], ['شنطة تغيير', 'Changing bag'], ['مظلة', 'Sun canopy']],
+    ba02: [['السرير', 'Cot'], ['مرتبة', 'Mattress'], ['شرشف', 'Sheet'], ['ناموسية', 'Mosquito net']],
+    ba03: [['كرسي السيارة', 'Car seat'], ['قاعدة ISOFIX', 'ISOFIX base'], ['دليل التركيب', 'Fitting guide']],
+    ba04: [['كرسي الطعام', 'High chair'], ['صينية', 'Tray'], ['حزام أمان', 'Safety harness']],
+    ba05: [['الحمالة', 'Carrier'], ['دعم رأس للرضع', 'Infant head support'], ['شنطة صغيرة', 'Carry pouch']],
+    tr01: [['الشنطة الكابين', 'Cabin case'], ['قفل TSA', 'TSA lock'], ['غطاء حماية', 'Protective cover'], ['بطاقة شنطة', 'Luggage tag']],
+    tr02: [['الشنطتين', 'Two cases'], ['قفلين', 'Two locks'], ['أغطية', 'Covers'], ['ميزان شنط', 'Luggage scale']],
+    tr03: [['الشنطة', 'Backpack'], ['غطاء مطر', 'Rain cover'], ['حزام وسط', 'Waist belt'], ['قفل', 'Padlock']],
+    to01: [['الصاروخ', 'Grinder'], ['الدرل', 'Drill'], ['شاحن', 'Charger'], ['شنطة العدة', 'Tool case']],
+    to02: [['الصاروخ', 'Grinder'], ['أسطوانة قطع', 'Cutting disc'], ['مفتاح الشد', 'Spanner']],
+    to03: [['الطقم كامل', 'Full socket set'], ['شنطة العدة', 'Case']],
+    to04: [['الدرل', 'Drill'], ['بطارية', 'Battery'], ['شاحن', 'Charger'], ['لقمة احتياطية', 'Spare bit']],
+    to06: [['السلم', 'Ladder'], ['حبل تثبيت', 'Tie strap']],
+    be01: [['الشمسية', 'Parasol'], ['القاعدة', 'Base'], ['شنطة', 'Bag']],
+    be02: [['الكرسي', 'Chair'], ['كيس تخزين', 'Storage bag']],
+    be03: [['الطقم كامل', 'Full toy set'], ['شنطة شبك', 'Mesh bag']],
+    be04: [['العوامة', 'Float'], ['طرمبة هواء', 'Air pump']],
+    be06: [['العربية', 'Cart'], ['غطاء', 'Cover'], ['حبل سحب', 'Pull strap']],
+    au04: [['الميكروفون', 'Microphone'], ['ريسيفر', 'Receiver'], ['بطاريات', 'Batteries']],
+    au05: [['السبيكر', 'Speaker'], ['شاحن', 'Charger'], ['كابل صوت', 'Audio cable']],
+    au06: [['المونيتور', 'Monitor'], ['الستاند', 'Stand'], ['كابل', 'Cable']],
+    ca03: [['كيس النوم', 'Sleeping bag'], ['كيس تخزين', 'Stuff sack']],
+    ca04: [['اللمبة', 'Lantern'], ['كابل شحن', 'Charging cable'], ['شنطة', 'Pouch']],
+    ca05: [['الكرسي', 'Chair'], ['شنطة', 'Bag']],
+    ca06: [['الحلل', 'Cookware'], ['الأدوات', 'Utensils'], ['الشنطة', 'Bag']]
+  };
   var GRADE_WORD = {
     A: [['زي الجديد', 'Like new'], ['استخدام خفيف جدًا، مفيش أي علامات', 'Very light use, no visible marks']],
     B: [['حالة جيدة', 'Good'], ['خدوش بسيطة في الجسم من الاستخدام العادي', 'Minor scratches from normal use']],
@@ -1298,6 +1328,34 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     'cr01|عكازين طبيين|Pair of crutches|medical|25|200|A|3|',
     'wk01|مشاية مساعدة (رولاتور)|Rollator walker|medical|60|600|B|1|900',
     'nb01|نيبولايزر منزلي|Home nebuliser|medical|180|900|A|1|3000',
+    /* pwa-27: the two categories that had no catalogue line (baby, travel) plus the thin
+       ones (tools, beach, audio, camp). Every photo below was already in the repo, credited
+       and indexed; only the catalogue lines and the per-item box lists were missing. */
+    'ba01|عربة أطفال قابلة للطي|Foldable baby stroller|baby|150|450|A|2',
+    'ba02|سرير أطفال أبيض|White baby cot|baby|120|360|B|1',
+    'ba03|كرسي سيارة للأطفال|Child car seat|baby|130|390|A|2',
+    'ba04|كرسي طعام للأطفال|Baby high chair|baby|90|270|B|1',
+    'ba05|حمالة أطفال|Baby carrier|baby|60|180|A|1',
+    'tr01|حقيبة سفر كابين|Cabin suitcase|travel|70|210|A|2',
+    'tr02|طقم شنط سفر قطعتين|Two-piece suitcase set|travel|110|330|B|1',
+    'tr03|شنطة ظهر سفر كبيرة|Large travel backpack|travel|80|240|B|1',
+    'to01|صاروخ ودرل ماكيتا|Angle grinder and drill kit|tools|220|660|B|1',
+    'to02|صاروخ قطع معدن|Metal cutting grinder|tools|150|450|B|1',
+    'to03|طقم مفاتيح وسوكيت|Socket and spanner set|tools|90|270|A|2',
+    'to04|درل شحن إمباكت|Cordless impact drill|tools|120|360|B|1',
+    'to06|سلم خشب ٤ درجة|Wooden step ladder|tools|60|180|C|1',
+    'be01|شمسية بحر مقلمة|Striped beach parasol|beach|80|240|B|2',
+    'be02|كرسي بحر|Deck chair|beach|40|120|B|2',
+    'be03|طقم ألعاب رمل|Sand toy set|beach|30|90|B|2',
+    'be04|عوامة بحر|Pool float|beach|35|105|B|1',
+    'be06|عربية بحر قابلة للطي|Folding beach cart|beach|90|270|A|1',
+    'au04|ميكروفون لاسلكي|Wireless microphone|audio|100|300|B|2',
+    'au05|سبيكر مارشال بلوتوث|Marshall Bluetooth speaker|audio|300|900|A|1',
+    'au06|مونيتور استوديو + ستاند|Studio monitor and stand|audio|250|750|B|1',
+    'ca03|كيس نوم|Sleeping bag|camp|50|150|B|2',
+    'ca04|لمبة كامبينج|Camping lantern|camp|40|120|A|2',
+    'ca05|كرسي كامبينج|Camping chair|camp|35|105|B|2',
+    'ca06|طقم حلل كامبينج|Camp cookware set|camp|60|180|B|1',
 ];
 
   var PEOPLE = {
@@ -1322,7 +1380,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
   }
 
   return {
-    C: C, CATS: CATS, CAT_INCLUDES: CAT_INCLUDES, GRADE_WORD: GRADE_WORD, ITEMS: ITEMS, PEOPLE: PEOPLE, PHOTO_INDEX: PHOTO_INDEX,
+    C: C, CATS: CATS, CAT_INCLUDES: CAT_INCLUDES, INCLUDES_BY_ITEM: INCLUDES_BY_ITEM, GRADE_WORD: GRADE_WORD, ITEMS: ITEMS, PEOPLE: PEOPLE, PHOTO_INDEX: PHOTO_INDEX,
     parseItem: parseItem,
     egp: egp, toEGP: toEGP, fmtEGP: fmtEGP,
     cairoToday: cairoToday, addDays: addDays, daysBetween: daysBetween, overlaps: overlaps, isDay: isDay, nowISO: nowISO,
@@ -1536,7 +1594,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
   'use strict';
   if (!api) return;
   var C = api.C, CATS = api.CATS, ITEMS = api.ITEMS, PEOPLE = api.PEOPLE;
-  var CAT_INCLUDES = api.CAT_INCLUDES, GRADE_WORD = api.GRADE_WORD;
+  var CAT_INCLUDES = api.CAT_INCLUDES, INCLUDES_BY_ITEM = api.INCLUDES_BY_ITEM, GRADE_WORD = api.GRADE_WORD;
 
   function rnd(str, mod) { return api.hashNum(str) % mod; }
   function money(n) { return Math.round(n / 1000) * 1000; }
@@ -1588,7 +1646,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         if (r >= 97) st = 'pending';
         else if (r === 96) st = 'paused';
         else if (r === 95) st = 'rejected';
-        var inc = CAT_INCLUDES[it.cat].map(function (p) { return { ar: p[0], en: p[1] }; });
+        var inc = (INCLUDES_BY_ITEM[it.id] || CAT_INCLUDES[it.cat]).map(function (p) { return { ar: p[0], en: p[1] }; });
         db.listings.push({
           id: lid, catalogueId: it.id, ownerId: ownerId, unitTag: 'وحدة ' + u + ' / Unit ' + u,
           titleAr: it.ar, titleEn: it.en, category: it.cat, grade: grade,
@@ -5283,6 +5341,10 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
   }
   function cardHTML(c) {
     var title = I.pick(c, 'title');
+    /* The public projection hides an owner who has not opted into being shown, and the card
+       used to print the separator anyway, leaving «جديد ·» with nothing after the dot. Show
+       the city only when there is one; display only, the API keeps sending the same fields. */
+    var city = c.ownerHidden ? '' : (I.pick(c, 'city') || '');
     return '<article class="card">' +
       '<a class="card-img" href="#/listing/' + esc(c.id) + '">' +
         '<img src="' + img(c.images[0]) + '" alt="' + esc(title) + '">' +
@@ -5292,7 +5354,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       '<div class="card-body">' +
         '<a class="card-title" href="#/listing/' + esc(c.id) + '">' + esc(title) + '</a>' +
         '<div class="row" style="gap:6px;flex-wrap:wrap">' + stars(c.ownerRating, c.ownerReviews) +
-          '<span class="xs muted">· ' + esc(I.pick(c, 'city')) + '</span></div>' +
+          (city ? '<span class="xs muted">· ' + esc(city) + '</span>' : '') + '</div>' +
         '<div class="card-price">' + I.money(c.dayRate) + ' <small>' + I.t('perDay') + '</small></div>' +
         (c.monthRate ? '<div class="card-month">' + esc(I.t('orMonthly')) + ' ' + I.money(c.monthRate) + ' ' + esc(I.t('perMonth')) + '</div>' : '') +
         '<div class="card-dep">' + I.t('deposit') + ': ' + I.money(c.deposit) + '</div>' +
