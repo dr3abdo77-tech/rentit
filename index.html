@@ -3487,7 +3487,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
 (function (root) {
   'use strict';
   var TERMS = {
-    version: 'terms-v5',
+    version: 'terms-v6',
     sections: {
       ar: [
         { h: 'إحنا مين', p: 'rentit منصة بتوسّط بين صاحب القطعة واللي عايز يستrentit. إحنا مش بنوصّل ومش بنستلم القطعة: الطرفين بيتقابلوا وبيستلموا ويسلّموا بنفسهم، وإحنا بنأمّن التعامل ونسجّله ونحل أي خلاف.' },
@@ -3501,7 +3501,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         { h: 'الإلغاء', p: 'لو ألغيت بعد تأكيد الحجز وبعد ما بيانات الطرفين اتكشفت، بيتخصم ١٠٪ من قيمة الإيجار وبيترجعلك الباقي مع التأمين.' },
         { h: 'بعد كشف البيانات', p: 'بمجرد ما بيانات الطرفين تظهر لبعض، الطلب بيكمل، وأي مستحقات للمنصة عليه بتبقى مستحقة ومش بترجع.' },
         { h: 'التحقق', p: 'عند التسجيل بنطلب صورة البطاقة وصورة لوشك، لمنع الاحتيال وحماية الطرفين. صورة البطاقة بتتحفظ مع حسابك كمستند التحقق، وبتفضل محفوظة بعد الموافقة على الحساب، وبنجيبها لو حصل خلاف أو تحقيق في طلب.' },
-        { h: 'النقط', p: 'صاحب القطعة بيجمع نقط على كل تأجير بيكتمل بعد سكان الإرجاع: نقطة لكل ١٠ جنيه من قيمة الإيجار، والعدد بيتضاعف من تالت تأجير وبيبقى ٣ أضعاف من سادس تأجير. النقط بتستخدم كخصم على مستحقات المنصة: كل ١٠٠ نقطة = ٥ جنيه، وبحد أقصى ٣٠٪ في الطلب الواحد.' },
+        { h: 'النقط', p: 'النقط حافز لصاحب القطعة: بيجمعها على كل تأجير بيكتمل بعد مسح الإرجاع، نقطة لكل ١٠ جنيه من قيمة إيجار قطعه، والعدد بيتضاعف ×٢ من تالت تأجير و×٣ من سادس تأجير. كل ما قطعه اتأجرت أكتر، النقط اللي بيجمعها بتزيد. النقط رصيد بيتراكم في حسابه ومش بتتصرف كخصم ولا كرصيد فلوس.' },
         { h: 'سجل الطلب', p: 'كل خطوة مسجلة في طلبك: الدفع، كشف البيانات، التسليم، الإرجاع، والصور.' }
       ],
       en: [
@@ -3516,7 +3516,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         { h: 'After the details are revealed', p: 'Once the two sides\u2019 details are shown to each other, the order goes ahead, and anything owed to the platform on it becomes due and is not refunded.' },
         { h: 'Late return fee', p: 'The return is measured from the time of the handover QR scan plus the agreed rental duration. The first two hours late are free. After that, every day late, or part of a day, costs one and a half days\u2019 rent, for a maximum of three days (so four and a half days\u2019 rent at the top), taken from the deposit and paid to the owner in full. The fee never exceeds the value of the item, and if the deposit does not cover it the rest is recorded on the order. Past three days without a return the fee stops at the amount already accrued, the order becomes «not returned» and the case goes to the platform admin, who decides the next step.' },
         { h: 'Verification', p: 'When you sign up we ask for a photo of your ID card and a photo of your face, to prevent fraud and protect both sides. The ID photo is kept with your account as the verification document, it stays on file after the account is approved, and we go back to it if there is a dispute or an investigation into an order.' },
-        { h: 'Points', p: 'An owner collects points on every rental that completes after the return scan: one point for every EGP 10 of rental value, doubled from the third rental and tripled from the sixth. Points are used as a discount on what is owed to the platform: every 100 points = EGP 5, capped at 30% on any single order.' },
+        { h: 'Points', p: 'Points are an incentive for the owner: they are collected on every rental that completes after the return scan, one point for every EGP 10 of that owner rental value, doubled from the third completed rental and tripled from the sixth. The more an owner items get rented, the more points are collected. Points are a running balance in the owner account; they are not spent as a discount and they are not cash.' },
         { h: 'Order record', p: 'Every step is recorded on your order: the payment, the reveal of details, the handover, the return, and the photos.' }
       ]
     },
@@ -6565,20 +6565,19 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         return '<button class="tab' + (tab === x[0] ? ' on' : '') + '" data-act="owner-tab" data-tab="' + x[0] + '">' + esc(t(x[1])) + '</button>';
       }).join('') + '</div>' +
       verifyPanel(user);
-      (function () {
+    head += (function () {
         var pts = user.pointsBalance || 0;
         var done = user.completedRentals || 0;
         var mult = done >= 6 ? 3 : (done >= 3 ? 2 : 1);
-        var egp = Math.floor(pts / 100) * 5;
         return '<div class="panel panel-tight small mt12" id="owner-fees">' +
           '<div class="row gap12" style="flex-wrap:wrap">' +
             '<span class="pill pill-grey">' + esc(I.lang === 'ar' ? 'نقطك' : 'Your points') + ': <b>' + pts + '</b></span>' +
             '<span class="pill pill-grey">' + esc(I.lang === 'ar' ? 'مضاعف النقط' : 'Points multiplier') + ': ×' + mult + '</span>' +
-            '<span class="pill pill-grey">' + esc(I.lang === 'ar' ? 'قيمة الخصم' : 'Discount value') + ': ' + money(egp * 100) + '</span>' +
+            '<span class="pill pill-grey">' + esc(I.lang === 'ar' ? 'تأجيرات مكتملة' : 'Completed rentals') + ': ' + done + '</span>' +
           '</div>' +
           '<p class="xs muted mt8">' + esc(I.lang === 'ar'
-            ? 'كل ١٠٠ نقطة = ٥ جنيه خصم، والنقط بتتحسب بعد مسح الإرجاع.'
-            : 'Every 100 points = EGP 5 off, and points are counted after the return scan.') + '</p></div>';
+            ? 'بتكسب نقط من كل تأجير بيكتمل بعد مسح الإرجاع: نقطة لكل ١٠ جنيه من قيمة إيجارك. وكل ما تأجيراتك تكتر، المضاعف بيزيد: ×٢ من تالت تأجير و×٣ من سادس تأجير.'
+            : 'You collect points on every rental that completes after the return scan: one point per EGP 10 of your rental value. The more you rent out, the higher the multiplier: x2 from your third rental, x3 from your sixth.') + '</p></div>';
       })();
 
     if (tab === 'listings') {
@@ -6597,8 +6596,8 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         '<div class="field" style="flex:1"><label>' + esc(t('itemValue')) + '</label><input id="nl-value" type="number" min="0" placeholder="12000"></div></div>' +
         '<div class="hint" id="nl-dep-out">' + esc(t('depCalcHint')) + '</div>' +
         '<div class="hint" id="nl-net-out">' + esc(I.lang === 'ar'
-          ? 'المنصة بتاخد ٥٪ من قيمة الإيجار، بتتخصم من مستحقاتك.'
-          : 'The platform takes 5% of the rental value, deducted from your payout.') + '</div>' +
+          ? 'اللي بيوصلك = سعرك اليومي بعد خصم حصة المنصة، وبيظهر بالتفصيل في كشف حسابك.'
+          : 'What reaches you is your day rate after the platform share, shown line by line in your statement.') + '</div>' +
         '<div class="field"><label>' + esc(t('unitTag')) + '</label><input id="nl-tag" value="وحدة 1 / Unit 1"></div>' +
         '<div class="field"><label>' + esc(t('wear')) + '</label><textarea id="nl-wear" rows="2"></textarea></div>' +
         '<div class="field"><label>' + esc(t('photosPick')) + '</label><div class="row" id="nl-photos">' +
@@ -7525,10 +7524,9 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       if (!nout) return;
       var rate = Math.round(Number(e.target.value || 0) * 100);
       if (rate > 0) {
-        var fee = Math.round(rate * Core.C.COMMISSION_BPS / 10000);
-        nout.textContent = (I.lang === 'ar' ? 'المنصة بتاخد ٥٪: ' : 'Platform 5%: ') + I.money(fee) +
-          (I.lang === 'ar' ? ' لكل يوم إيجار، وتقبض ' : ' per rental day, you net ') + I.money(rate - fee) +
-          (I.lang === 'ar' ? ' قبل النقط.' : ' before points.');
+        var net = rate - Core.landlordCut(rate);
+        nout.textContent = (I.lang === 'ar' ? 'بتقبض ' : 'You net ') + I.money(net) +
+          (I.lang === 'ar' ? ' لكل يوم إيجار بعد حصة المنصة.' : ' per rental day after the platform share.');
       }
       return;
     }
