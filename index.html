@@ -1742,6 +1742,44 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     };
   }
 
+  /* Fields that were added to listings after the first seed exist on a fresh database but not
+     on one a browser has been carrying since before them. Fill them once, from data that is
+     already there (the owner account, or the listing a unit points at), and record on the
+     database that it happened so a later edit is never overwritten. */
+  function migrateDb(db) {
+    if (!db || typeof db !== 'object') return [];
+    db.migrations = db.migrations || {};
+    var ran = [], at = api.nowISO();
+    if (!db.migrations.areaV1) {
+      var n = 0;
+      (db.listings || []).forEach(function (L) {
+        var ow = getUser(db, L.ownerId);
+        if (!ow) return;
+        [['districtAr'], ['districtEn'], ['governorateAr'], ['governorateEn'], ['cityAr'], ['cityEn']].forEach(function (f) {
+          var k = f[0];
+          if (!L[k] && ow[k]) { L[k] = ow[k]; n++; }
+        });
+      });
+      db.migrations.areaV1 = { at: at, filled: n };
+      ran.push('areaV1:' + n);
+    }
+    if (!db.migrations.unitValueV1) {
+      var m = 0;
+      (db.orders || []).forEach(function (o) {
+        (o.units || []).forEach(function (u) {
+          var L = getListing(db, u.listingId);
+          if (!L) return;
+          if (u.value == null && L.value != null) { u.value = L.value; m++; }
+          if (u.ownerDayRate == null && L.dayRate != null) { u.ownerDayRate = L.dayRate; m++; }
+        });
+      });
+      db.migrations.unitValueV1 = { at: at, filled: m };
+      ran.push('unitValueV1:' + m);
+    }
+    return ran;
+  }
+
+  api.migrateDb = migrateDb;
   api.getUser = getUser; api.getListing = getListing; api.getOrder = getOrder; api.getCatalogueItem = getCatalogueItem;
   api.conflictFor = conflictFor; api.busyRanges = busyRanges; api.isAvailable = isAvailable;
   api.buildQuote = buildQuote; api.makeOrder = makeOrder; api.pushTimeline = pushTimeline;
@@ -2906,6 +2944,18 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       ownerId: null, ownerNameAr: '', ownerNameEn: '',
       districtAr: L.districtAr || null, districtEn: L.districtEn || null,
       governorateAr: L.governorateAr || null, governorateEn: L.governorateEn || null,
+      // resolved area for display: district + governorate, else the governorate, else the city.
+      // An old database can carry a listing with none of them, and a card must never print a dash.
+      areaAr: (function () {
+        var d = L.districtAr || (owner && owner.districtAr) || null;
+        var g = L.governorateAr || (owner && owner.governorateAr) || null;
+        return [d, g].filter(Boolean).join('، ') || L.cityAr || (owner && owner.cityAr) || '';
+      })(),
+      areaEn: (function () {
+        var d = L.districtEn || (owner && owner.districtEn) || null;
+        var g = L.governorateEn || (owner && owner.governorateEn) || null;
+        return [d, g].filter(Boolean).join(', ') || L.cityEn || (owner && owner.cityEn) || '';
+      })(),
       tenantRate: tenantRate(L.dayRate),
       ownerRating: r.avg, ownerReviews: r.count, cityAr: null, cityEn: null, ownerHidden: true,
       timesRented: L.timesRented, unitTag: L.unitTag, wearAr: L.wearAr, wearEn: L.wearEn
@@ -5417,6 +5467,11 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       local.db = Core.buildSeed();
       ls(DB_KEY, local.db);
     }
+    // databases carried over from before a field existed get backfilled once, here
+    try {
+      var ran = Core.migrateDb ? Core.migrateDb(local.db) : [];
+      if (ran && ran.length) ls(DB_KEY, local.db);
+    } catch (e) { /* a broken migration must never stop the app from loading */ }
     var uid = ls(USER_KEY);
     if (uid) local.user = Core.getUser(local.db, uid);
   }
@@ -5609,10 +5664,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
        the city only when there is one; display only, the API keeps sending the same fields. */
     var city = c.ownerHidden ? '' : (I.pick(c, 'city') || '');
     /* district + governorate only: enough to judge the area, never the street address */
-    var area = c.ownerHidden
-      ? [I.lang === 'ar' ? c.districtAr : c.districtEn, I.lang === 'ar' ? c.governorateAr : c.governorateEn]
-          .filter(Boolean).join(I.lang === 'ar' ? '، ' : ', ')
-      : '';
+    var area = c.ownerHidden ? ((I.lang === 'ar' ? c.areaAr : c.areaEn) || '') : '';
     return '<article class="card">' +
       '<a class="card-img" href="#/listing/' + esc(c.id) + '">' +
         '<img src="' + img(c.images[0]) + '" alt="' + esc(title) + '">' +
@@ -5927,7 +5979,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
             (p.images[0] ? '<img src="' + U.img(p.images[0]) + '" alt="">' : '<div class="ph"></div>') +
             '<div><div class="b small">' + esc(I.lang === 'ar' ? p.ar : p.en) + '</div>' +
             '<div class="xs muted">' + p.count + ' × ' + esc(t('day')) + '</div>' +
-            '<div class="b">' + money(p.dayRate) + ' <small class="muted xs">' + esc(t('perDay')) + '</small></div></div></a>';
+            '<div class="b">' + money(Core.tenantRate(p.dayRate)) + ' <small class="muted xs">' + esc(t('perDay')) + '</small></div></div></a>';
         }).join('') + '</div></section>' +
 
       '<section class="mt24"><div class="sect-head"><h2>' + esc(t('howTitle')) + '</h2></div>' +
@@ -6001,9 +6053,8 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     var dayPrice = c.tenantRate || Core.tenantRate(c.dayRate);
     var rent = dayPrice * days;
     var due = rent + Core.C.DELIVERY_FEE_PIASTRES + c.deposit;
-    var areaAr = [c.districtAr, c.governorateAr].filter(Boolean).join('، ');
-    var areaEn = [c.districtEn, c.governorateEn].filter(Boolean).join(', ');
-    var area = I.lang === 'ar' ? areaAr : areaEn;
+    // resolved by the API: district + governorate, else governorate, else the owner's city
+    var area = (I.lang === 'ar' ? c.areaAr : c.areaEn) || '';
     var title = I.pick(c, 'title');
     var reviews = d.reviews.map(function (r) {
       return '<div class="review"><div class="row" style="gap:6px"><span class="stars">' + '★'.repeat(r.stars) + '☆'.repeat(5 - r.stars) + '</span>' +
@@ -6042,7 +6093,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
             '<div class="sib-body"><div class="b small">' + esc(I.pick(s, 'title')) + '</div>' +
               '<div class="xs muted">' + esc(s.id) + ' · ' + esc(s.unitTag || '') + ' · ' + esc(U.gradeLabel(s.grade)) + '</div>' +
               '<div class="row mt8" style="gap:6px">' + U.stars(s.ownerRating, s.ownerReviews) + '</div></div>' +
-            '<div class="sib-price"><div class="b">' + money(s.dayRate) + '</div>' +
+            '<div class="sib-price"><div class="b">' + money(Core.tenantRate(s.dayRate)) + '</div>' +
               '<div class="xs muted">' + esc(t('perDay')) + '</div>' +
               '<div class="xs muted">' + esc(t('deposit')) + ' ' + money(s.deposit) + '</div></div>' +
           '</a>';
@@ -6056,7 +6107,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
 
       '<div class="panel" id="owner-locked"><div class="sect-head"><h4>' + esc(t('aboutOwner')) + '</h4></div>' +
         '<div class="seller"><div class="avatar">' + icon('pin', 'i18') + '</div>' +
-        '<div><div class="b">' + esc(I.lang === 'ar' ? 'المنطقة' : 'Area') + ': ' + esc(area || '—') + '</div>' +
+        '<div>' + (area ? '<div class="b">' + esc(I.lang === 'ar' ? 'المنطقة' : 'Area') + ': ' + esc(area) + '</div>' : '') +
         '<div class="row mt8">' + U.stars(d.rating.avg, d.rating.count) + '</div></div></div>' +
         '<div class="mt12">' + (reviews || '<p class="small muted">' + esc(I.lang === 'ar' ? 'مفيش تقييمات لسه.' : 'No reviews yet.') + '</p>') + '</div></div>' +
 
@@ -6094,7 +6145,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     var days = Math.max(1, Core.daysBetween(state.dates.start, state.dates.end));
     return '<div class="panel"><h1 style="font-size:22px">' + esc(I.lang === 'ar' ? p.ar : p.en) + '</h1>' +
       '<p class="small muted mt8">' + (I.lang === 'ar' ? 'الباكدج بيحجز كل وحداته مع بعض — إما كله أو مفيش.' : 'A package reserves every component unit together — all or nothing.') + '</p>' +
-      '<div class="kv mt12"><span>' + esc(t('perDay')) + '</span><span>' + money(p.dayRate) + '</span></div>' +
+      '<div class="kv mt12"><span>' + esc(t('perDay')) + '</span><span>' + money(Core.tenantRate(p.dayRate)) + '</span></div>' +
       '<div class="kv"><span>' + esc(t('deposit')) + '</span><span>' + money(p.deposit) + '</span></div>' +
       '<button class="btn mt12" data-act="add-pkg" data-id="' + esc(p.id) + '">' + esc(t('addCart')) + '</button></div>' +
       '<div class="grid-cards mt16">' + comps.map(U.cardHTML).join('') + '</div>';
@@ -6220,7 +6271,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         return '<div class="line"><img src="' + U.img(l.image) + '" alt="">' +
           '<div><a class="b" href="#/listing/' + esc(l.id) + '">' + esc(I.pick(l, 'title')) + '</a>' +
           '<div class="xs muted">' + esc(t('unitId')) + ': ' + esc(l.id) + ' · ' + esc(l.unitTag || '') + '</div>' +
-          '<div class="small mt8">' + money(l.dayRate) + ' × ' + days + ' = <b>' + money(l.dayRate * days) + '</b></div>' +
+          '<div class="small mt8">' + money(l.tenantRate || Core.tenantRate(l.dayRate)) + ' × ' + days + ' = <b>' + money((l.tenantRate || Core.tenantRate(l.dayRate)) * days) + '</b></div>' +
           '<div class="xs muted">' + esc(t('deposit')) + ': ' + money(l.deposit) + '</div></div>' +
           '<div class="act"><button class="btn btn-ghost btn-sm" data-act="cart-remove" data-id="' + esc(l.id) + '">' + esc(t('remove')) + '</button></div></div>';
       }).join('') +
