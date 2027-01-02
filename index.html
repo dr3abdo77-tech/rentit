@@ -1663,6 +1663,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     order.timeline.push({ at: api.nowISO(), state: state, noteAr: ar, noteEn: en, actorId: actorId || null });
   }
 
+
   /* ---------- search ---------- */
   function publishedListings(db) {
     return db.listings.filter(function (L) { return L.status === 'published'; });
@@ -2371,6 +2372,20 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     return total;
   }
 
+  /* A "waiting for the other side" line is true while the stage is open and false the
+     moment it closes. The entry and its timestamp stay; only the note is rewritten, so
+     a finished order does not read as if something were still pending. */
+  function settleWaiting(order, state, ar, en) {
+    var tl = order.timeline || [];
+    for (var i = tl.length - 1; i >= 0; i--) {
+      if (tl[i].state === state && !tl[i].settled) {
+        tl[i].noteAr = ar; tl[i].noteEn = en; tl[i].settled = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
   function scanOrder(db, req) {
     var o = api.getOrder(db, req.orderId);
     if (!o) return api.err('NOT_FOUND');
@@ -2395,14 +2410,28 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     if (!photos.length) return api.err('NEED_PHOTO');
     var rec = { side: side, by: actor.id, at: api.nowISO(), photos: photos, note: String(req.note || '').slice(0, 300) };
     o.scans[stage].push(rec);
-    o.custody.push({ stage: stage, at: rec.at, by: actor.id, photos: photos, checklist: [],
+    o.custody.push({ stage: stage, side: side, at: rec.at, by: actor.id, photos: photos, checklist: [],
       noteAr: rec.note || null, noteEn: rec.note || null });
 
     if (stage === 'handover') {
-      o.status = 'handed_over';
-      api.pushTimeline(o, 'handed_over', 'التسليم اتأكد بمسح QR وصور', 'Handover confirmed by QR scan and photos', actor.id);
+      /* Both sides scan at the meetup: the owner confirms he handed the item over and the
+         renter confirms he received it. The order stays «confirmed» until both scans are
+         in, the same way the return already needs both. Flipping it on the first scan put
+         the other side's page straight onto the return step and refused their handover
+         scan with BAD_STATE. */
+      var hSides = o.scans.handover.map(function (x) { return x.side; });
+      if (hSides.indexOf('renter') >= 0 && hSides.indexOf('owner') >= 0) {
+        o.status = 'handed_over';
+        api.pushTimeline(o, 'handed_over', 'التسليم اتأكد بمسح QR وصور', 'Handover confirmed by QR scan and photos', actor.id);
+        settleWaiting(o, 'handover_scan', 'مسح تسليم من طرف واحد — اتأكد بعدها بمسح الطرف التاني',
+          'One handover scan, later confirmed by the other side');
+        audit(db, actor.id, 'scan_handover', o.code, null);
+        return { ok: true, order: o, stage: stage, waitingForOther: false };
+      }
+      api.pushTimeline(o, 'handover_scan', 'مسح تسليم من طرف واحد، مستنيين الطرف التاني',
+        'One handover scan recorded, waiting for the other side', actor.id);
       audit(db, actor.id, 'scan_handover', o.code, null);
-      return { ok: true, order: o, stage: stage, waitingForOther: false };
+      return { ok: true, order: o, stage: stage, waitingForOther: true };
     }
 
     var sides = o.scans.return.map(function (x) { return x.side; });
@@ -2451,6 +2480,8 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
       }
       db.earnings.forEach(function (e) { if (e.orderId === o.id && e.status === 'pending_inspection') e.status = 'eligible'; });
       awardPoints(db, o);
+      settleWaiting(o, 'return_scan', 'مسح إرجاع من طرف واحد — اتأكد بعدها بمسح الطرف التاني',
+        'One return scan, later confirmed by the other side');
       api.pushTimeline(o, 'completed', 'الاستلام اتأكد بمسح الطرفين: التأمين اتحرر والنقط اتحسبت',
         'Return confirmed by both scans: deposit released, points awarded', actor.id);
       audit(db, actor.id, 'scan_return_complete', o.code, null);
@@ -3413,6 +3444,7 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
     confirmed: ['مؤكد', 'Confirmed'],
     handed_over: ['اتسلّم بمسح QR', 'Handed over by QR scan'],
     return_scan: ['سكان الإرجاع اتسجّل', 'Return scan recorded'],
+    handover_scan: ['سكان التسليم اتسجّل', 'Handover scan recorded'],
     deposit_settled: ['التأمين اتسوّى', 'Deposit settled'],
     late_fee: ['غرامة تأخير', 'Late return fee'],
     not_returned: ['لم تُرجع', 'Not returned'],
@@ -6483,8 +6515,13 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
 
     var qrPanel = '';
     if (o.qr && o.mySide && (o.status === 'confirmed' || o.status === 'handed_over')) {
+      /* The panel follows what this side still has to do, not the order's status.
+         While the order is «confirmed» the handover is open for whichever side has not
+         scanned it yet; the return opens only once the handover is closed by both. */
+      var handMine = (o.scans.handover || []).some(function (x) { return x.side === o.mySide; });
+      var retMine = (o.scans.return || []).some(function (x) { return x.side === o.mySide; });
       var stage = o.status === 'confirmed' ? 'handover' : 'return';
-      var mineDone = (o.scans[stage] || []).some(function (x) { return x.side === o.mySide; });
+      var mineDone = stage === 'handover' ? handMine : retMine;
       var mineCode = (o.qr[stage] && o.qr[stage].mine) || '';
       qrPanel = '<div class="panel" id="qr-panel"><h4>' + esc(stage === 'handover'
           ? (I.lang === 'ar' ? 'التسليم بمسح QR' : 'Handover by QR scan')
@@ -6495,9 +6532,9 @@ window.__BRAND__ = {"apple-touch-icon-180.png":"data:image/png;base64,iVBORw0KGg
         '<div class="qr-box">' + (typeof QR !== 'undefined' ? QR.svg(mineCode, { width: 190 }) : '') +
           '<div class="qr-code">' + esc(mineCode) + '</div></div>' +
         (mineDone
-          ? '<p class="pill pill-green">' + esc(I.lang === 'ar' ? 'مسحت الكود' : 'Your scan is recorded') + '</p>'
+          ? '<p class="pill pill-green">' + esc(I.lang === 'ar' ? 'مسحت الكود، مستنيين مسح الطرف التاني' : 'Your scan is recorded; waiting for the other side') + '</p>'
           : '<div class="field"><label>' + esc(I.lang === 'ar' ? 'كود الطرف التاني' : "The other side's code") + '</label>' +
-            '<input id="scan-token" placeholder="RNT-H-XXXXXXXX" autocomplete="off"></div>' +
+            '<input id="scan-token" placeholder="' + (stage === 'handover' ? 'RNT-H-XXXXXXXX' : 'RNT-R-XXXXXXXX') + '" autocomplete="off"></div>' +
             '<div class="row gap8 mt8">' +
               '<button class="btn btn-ghost btn-sm" data-act="scan-photo">' + esc(I.lang === 'ar' ? 'صوّر القطعة' : 'Photograph the item') + '</button>' +
               '<span class="pill pill-grey" id="scan-photo-count">0</span></div>' +
